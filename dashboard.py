@@ -15,7 +15,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 app = Flask(__name__)
 
-# Cesty k databáze v rámci projektu meteor-collector
+# Database paths within the project directory
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "hlohovec.sqlite3")
 DB_TEMP = os.path.join(BASE_DIR, "hlohovec_web.tmp")
@@ -32,7 +32,7 @@ if not logger.handlers:
     ch.setFormatter(logging.Formatter('[%(asctime)s] %(levelname)s: %(message)s'))
     logger.addHandler(ch)
 
-# Globálny stav pre Web API
+# Global state exposed through the Web API
 state = {
     "stats": {"last_hour": 0, "today": 0, "month": 0, "last_time": "-", "last_dur": "-"},
     "top_meteor": {"id": "-", "duration": "-", "size": "-", "weight": "-", "q": "-", "date": "-", "time": "-"},
@@ -41,17 +41,16 @@ state = {
         "month": {"labels": [f"{d:02d}" for d in range(1, 31)], "data": [0] * 30},
         "year": {"labels": [f"{m:02d}" for m in range(1, 13)], "data": [0] * 12}
     },
-    "table": {"columns": [], "rows": []},
     "fft_data": {"labels": [], "values": [], "sigmas": {"3sigma": 0, "5sigma": 0}},
     "spectrogram_data": {"matrix": [[0.0] * 31 for _ in range(12)], "year_label": "-"}
 }
 
-# Globálne vyhradená pamäť pre dočítavanie noviniek bez reloaded celej DB
+# In-memory row buffer to pick up new records without reloading the whole database
 memory_rows = []
 last_processed_id = 0
 
-# Filtračné limity
-BLOCKED_TOP_IDS = {534}
+# Filtering limits
+BLOCKED_TOP_IDS = {534}  # Manually blocked dataset IDs (known artifacts)
 MAX_CAPTURE_MS = 50_000
 NON_METEOR_LONG_MS = 20_000
 NON_METEOR_DRIFT_HZ = 800
@@ -68,7 +67,7 @@ def _row_value(row, key, default=0):
 
 
 def is_probable_meteor_row(row):
-    """Filtrácia artefaktov a ne-meteoritických ozvien."""
+    """Filter out artifacts and non-meteor echoes."""
     lasting_ms = int(_row_value(row, "lasting_ms", 0))
     peaks_count = int(_row_value(row, "peaks_count", 0))
     lasting_scans = int(_row_value(row, "lasting_scans", 0))
@@ -89,37 +88,43 @@ def is_probable_meteor_row(row):
     return True
 
 
+def _extract_dates(rows):
+    """Parse all event dates from rows into a list of datetime objects."""
+    dates = []
+    for row in rows:
+        try:
+            dates.append(datetime.datetime.strptime(row["utc_date"], "%Y-%m-%d"))
+        except Exception:
+            pass
+    return dates
+
+
 def calculate_fft_and_spectrogram(rows_fall):
     if not rows_fall:
         return
 
-    # 1. Lomb-Scargle Analýza (vrátená do pôvodného stavu bez filtrovania bodov)
+    # 1. Lomb-Scargle periodicity analysis
     try:
-        dates_extracted = []
-        for row in rows_fall:
-            try:
-                dates_extracted.append(datetime.datetime.strptime(row["utc_date"], "%Y-%m-%d"))
-            except Exception:
-                pass
+        dates_extracted = _extract_dates(rows_fall)
 
         if dates_extracted:
             min_date = min(dates_extracted)
             max_date = max(dates_extracted)
-            celkovo_dni = (max_date - min_date).days + 1
-            if celkovo_dni < 45:
-                celkovo_dni = 45
+            total_days = (max_date - min_date).days + 1
+            if total_days < 45:
+                total_days = 45
 
-            daily_timeline = [0.0] * celkovo_dni
+            daily_timeline = [0.0] * total_days
             for row in rows_fall:
                 try:
                     dt = datetime.datetime.strptime(row["utc_date"], "%Y-%m-%d")
                     day_idx = (dt - min_date).days
-                    if 0 <= day_idx < celkovo_dni:
+                    if 0 <= day_idx < total_days:
                         daily_timeline[day_idx] += float(row["lasting_ms"]) / 1000.0
                 except Exception:
                     pass
 
-            t_days = np.arange(0, celkovo_dni, dtype=float)
+            t_days = np.arange(0, total_days, dtype=float)
             y_vals = np.array(daily_timeline, dtype=float)
 
             y_mean = np.mean(y_vals)
@@ -137,7 +142,7 @@ def calculate_fft_and_spectrogram(rows_fall):
             sigma_3_level = power_mean + 3 * power_std
             sigma_5_level = power_mean + 5 * power_std
 
-            # Odosielame všetky dáta pre zachovanie plynulosti a celistvosti krivky grafu
+            # Send all data to preserve smoothness and integrity of the chart curve
             state["fft_data"] = {
                 "labels": [float(p) for p in ls_periods],
                 "values": [float(v) for v in ls_power],
@@ -149,15 +154,10 @@ def calculate_fft_and_spectrogram(rows_fall):
     except Exception as e:
         logger.exception("FFT error: %s", e)
 
-    # 2. Ročný Spektrogram (Waterfall Matrix)
+    # 2. Yearly spectrogram (waterfall matrix)
     try:
         spec_matrix = [[0.0] * 31 for _ in range(12)]
-        dates_extracted = []
-        for row in rows_fall:
-            try:
-                dates_extracted.append(datetime.datetime.strptime(row["utc_date"], "%Y-%m-%d"))
-            except Exception:
-                pass
+        dates_extracted = _extract_dates(rows_fall)
 
         target_year = datetime.datetime.now().year
         if dates_extracted:
@@ -194,13 +194,13 @@ def calculate_fft_and_spectrogram(rows_fall):
 
 
 def update_dashboard_state():
-    """Táto funkcia sa spustí presne o 00, 15, 30, 45 minúte a načítava iba nové záznamy."""
+    """Run at 00, 15, 30, 45 minutes and load only new records from the database."""
     global memory_rows, last_processed_id
 
-    logger.info("[CRON] Kontrolujem a načítavam najnovšie záznamy z databázy...")
+    logger.info("[CRON] Checking and loading the latest records from the database...")
 
     if not os.path.exists(DB_PATH):
-        logger.warning("Databáza %s neexistuje!", DB_PATH)
+        logger.warning("Database %s does not exist!", DB_PATH)
         return
 
     try:
@@ -214,15 +214,14 @@ def update_dashboard_state():
             (last_processed_id, MAX_CAPTURE_MS)
         )
         new_rows = cur.fetchall()
-        column_names = [d[0] for d in cur.description] if cur.description else []
 
         if new_rows:
             filtered_new = [r for r in new_rows if int(r["id"]) not in BLOCKED_TOP_IDS and is_probable_meteor_row(r)]
             memory_rows.extend(filtered_new)
             last_processed_id = max(int(r["id"]) for r in new_rows)
-            logger.info(f"[CRON] Pridaných {len(filtered_new)} nových záznamov. Celkovo v pamäti: {len(memory_rows)}")
+            logger.info(f"[CRON] Added {len(filtered_new)} new records. Total in memory: {len(memory_rows)}")
         else:
-            logger.info("[CRON] Žiadne nové záznamy v databáze.")
+            logger.info("[CRON] No new records in the database.")
 
         conn.close()
 
@@ -241,7 +240,9 @@ def update_dashboard_state():
         top_data = {}
         if top_row:
             dur_s = top_row["lasting_ms"] / 1000.0
+            # Electron line density q [el/m] estimated from ionization model
             q_val = (dur_s / (7e-14)) if dur_s > 0 else 0
+            # Estimated mass [mg] and diameter [mm] based on empirical millisecond relations
             weight_mg = dur_s * 15
             size_mm = (dur_s ** (1 / 3)) * 2.5 if dur_s > 0 else 0
 
@@ -291,11 +292,10 @@ def update_dashboard_state():
         state["charts"]["h24"] = {"labels": hours, "data": hours_data}
         state["charts"]["month"] = {"labels": days_labels, "data": days_data}
         state["charts"]["year"] = {"labels": months_labels, "data": months_data}
-        state["table"] = {"columns": column_names, "rows": [list(r) for r in rows_fall[:50]]}
 
-        logger.info("[CRON] Aktualizácia stavu úspešná.")
+        logger.info("[CRON] Dashboard state update successful.")
     except Exception as e:
-        logger.exception("Aktualizácia stavu zlyhala: %s", e)
+        logger.exception("Dashboard state update failed: %s", e)
 
 
 scheduler = BackgroundScheduler()
@@ -346,8 +346,6 @@ canvas { width:100% !important; height:250px !important; }
 .spec-bin { flex:1; height:100%; background:#1a1a1a; border-radius:1px; }
 .spec-hours { display:flex; width:100%; padding-left:40px; justify-content:space-between; font-size:11px; color:#888; margin-top:6px; box-sizing:border-box;}
 
-.hidden-table-box { display: none !important; }
-
 @media(max-width:768px){ .card .big{font-size:50px;} #last_val{font-size:20px;} }
 </style>
 </head>
@@ -393,10 +391,6 @@ canvas { width:100% !important; height:250px !important; }
             <span>01 day</span><span>05</span><span>10</span><span>15</span><span>20</span><span>25</span><span>31 day</span>
         </div>
     </div>
-</div>
-
-<div class="hidden-table-box">
-    <table id="tbl"></table>
 </div>
 
 <script>
@@ -563,7 +557,9 @@ function update(){
     });
 }
 
-setInterval(update, 30000);
+// Refresh interval: the backend recomputes state every 15 minutes.
+// A 60s frontend poll keeps the UI fresh without excessive requests.
+setInterval(update, 60000);
 update();
 </script>
 </body>
