@@ -1,0 +1,48 @@
+# === Python ===
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtuálne prostredia
+.venv/
+venv/
+env/
+ENV/
+
+# === Databázy a dáta ===
+*.sqlite3
+*.sqlite
+*.db
+*.tmp
+hlohovec_web.tmp
+hlohovec_clean.sqlite3
+
+# Logy
+logs/
+*.log
+
+# === IDE / Editory ===
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# === OS ===
+.DS_Store
+Thumbs.db
+
+# === Flask / Python build ===
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# === Testy / Cache ===
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
