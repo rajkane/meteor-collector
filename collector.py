@@ -152,7 +152,8 @@ def main():
             current_freq_shift = int(round(peak_freq - TARGET_FREQ_HZ))
 
             now_utc = datetime.datetime.now(datetime.timezone.utc)
-            timestamp_str = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+            # UTC timestamp with milliseconds (truncated to 3 digits)
+            timestamp_str = now_utc.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
             # Terminal indicator bar
             meter_len = int(max(0, min(25, current_snr)))
@@ -189,7 +190,8 @@ def main():
 
                     if duration_ms >= MIN_DURATION_MS:
                         date_str = event_start_time.strftime("%Y-%m-%d")
-                        time_str = event_start_time.strftime("%H:%M:%S")
+                        # Store time with millisecond precision (truncated to 3 digits)
+                        time_str = event_start_time.strftime("%H:%M:%S.%f")[:-3]
 
                         # Write measured event parameters to SQLite
                         conn = sqlite3.connect(DB_PATH)
