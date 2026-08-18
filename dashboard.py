@@ -1,5 +1,4 @@
 import sqlite3
-import time
 import os
 import datetime
 import calendar
@@ -10,7 +9,7 @@ from logging import StreamHandler
 from collections import defaultdict
 from flask import Flask, render_template_string, jsonify
 import numpy as np
-from scipy.signal import lombscargle
+from astropy.time import Time
 from apscheduler.schedulers.background import BackgroundScheduler
 
 app = Flask(__name__)
@@ -38,11 +37,13 @@ state = {
     "top_meteor": {"id": "-", "duration": "-", "size": "-", "weight": "-", "q": "-", "date": "-", "time": "-"},
     "charts": {
         "h24": {"labels": [f"{h:02d}" for h in range(24)], "data": [0] * 24},
-        "month": {"labels": [f"{d:02d}" for d in range(1, 31)], "data": [0] * 30},
-        "year": {"labels": [f"{m:02d}" for m in range(1, 13)], "data": [0] * 12}
+        "month": {"labels": [f"{d:02d}" for d in range(1, 31)], "data": [0] * 30}
     },
-    "fft_data": {"labels": [], "values": [], "sigmas": {"3sigma": 0, "5sigma": 0}},
-    "spectrogram_data": {"matrix": [[0.0] * 31 for _ in range(12)], "year_label": "-"}
+    "spectrogram_data": {
+        "matrix": [[None] * 360 for _ in range(5)],
+        "years": [],
+        "showers": []
+    }
 }
 
 # In-memory row buffer to pick up new records without reloading the whole database
@@ -56,6 +57,24 @@ NON_METEOR_LONG_MS = 20_000
 NON_METEOR_DRIFT_HZ = 800
 NON_METEOR_MIN_PEAKS_LONG = 3
 NON_METEOR_LOW_PEAK_RATIO = 0.20
+
+# Spectrogram configuration
+SPECTROGRAM_YEARS = 5  # Number of years shown on the vertical axis
+SOLAR_LONGITUDE_BINS = 360  # Lambda_sol range 0-360 degrees on the horizontal axis
+
+# Major Northern-Hemisphere meteor showers: (name, solar longitude [deg])
+NORTHERN_SHOWERS = [
+    ("Quadrantids", 283.16),
+    ("Lyrids", 32.32),
+    ("Eta Aquariids", 45.5),
+    ("Arietids", 76.0),
+    ("Zeta Perseids", 78.0),
+    ("Perseids", 139.0),
+    ("Orionids", 208.5),
+    ("Leonids", 235.27),
+    ("Geminids", 262.0),
+    ("Ursids", 270.7),
+]
 
 
 def _row_value(row, key, default=0):
@@ -99,95 +118,97 @@ def _extract_dates(rows):
     return dates
 
 
+def _solar_longitude(utc_datetime):
+    """
+    Compute the solar longitude (lambda_sol) in degrees [0, 360) for a given UTC date.
+    Uses the standard astronomical convention where lambda_sol = 0° at the vernal
+    equinox (the J2000 epoch). Combines astropy (Julian date conversion) with the
+    classic high-precision solar longitude equation of the center.
+    """
+    try:
+        t = Time(utc_datetime, format="iso", scale="utc")
+        jd = t.jd
+    except Exception:
+        # Fallback Julian Date from pure datetime when astropy is unavailable
+        _magic = 367 * utc_datetime.year - int(7 * (utc_datetime.year + int((utc_datetime.month + 9) / 12)) / 4) + int(275 * utc_datetime.month / 9) + utc_datetime.day + 1721013.5
+        _h = utc_datetime.hour + utc_datetime.minute / 60.0 + utc_datetime.second / 3600.0
+        jd = _magic + _h / 24.0
+
+    n = jd - 2451545.0  # days since J2000.0
+    # Mean longitude, mean anomaly, and equation of center for the Sun
+    L = 280.460 + 0.9856474 * n
+    g = 357.528 + 0.9856003 * n
+    lam = L + 1.915 * math.sin(math.radians(g)) + 0.020 * math.sin(2 * math.radians(g))
+    return float(lam % 360.0)
+
+
 def calculate_fft_and_spectrogram(rows_fall):
+    """Build a 5-year solar-longitude spectrogram from the fall events."""
     if not rows_fall:
         return
 
-    # 1. Lomb-Scargle periodicity analysis
     try:
-        dates_extracted = _extract_dates(rows_fall)
+        # ---- Determine the 5 displayed years (most recent 5 with data) ----
+        dates = _extract_dates(rows_fall)
+        if not dates:
+            return
 
-        if dates_extracted:
-            min_date = min(dates_extracted)
-            max_date = max(dates_extracted)
-            total_days = (max_date - min_date).days + 1
-            if total_days < 45:
-                total_days = 45
+        max_year = max(d.year for d in dates)
+        # Most recent year displayed at the top of the spectrogram
+        year_list = [max_year - i for i in range(SPECTROGRAM_YEARS)]
+        year_index = {yr: idx for idx, yr in enumerate(year_list)}
 
-            daily_timeline = [0.0] * total_days
-            for row in rows_fall:
-                try:
-                    dt = datetime.datetime.strptime(row["utc_date"], "%Y-%m-%d")
-                    day_idx = (dt - min_date).days
-                    if 0 <= day_idx < total_days:
-                        daily_timeline[day_idx] += float(row["lasting_ms"]) / 1000.0
-                except Exception:
-                    pass
+        # Row-major matrix: [year_row][solar_longitude_bin]
+        spec_matrix = [[None] * SOLAR_LONGITUDE_BINS for _ in range(SPECTROGRAM_YEARS)]
 
-            t_days = np.arange(0, total_days, dtype=float)
-            y_vals = np.array(daily_timeline, dtype=float)
-
-            y_mean = np.mean(y_vals)
-            y_std = np.std(y_vals)
-            y_detrended = (y_vals - y_mean) / (y_std if y_std > 0 else 1.0)
-
-            ls_periods = np.logspace(np.log10(7200 / 86400), np.log10(365.0), 8192)
-            ls_frequencies = 2 * np.pi / ls_periods
-
-            ls_power = lombscargle(t_days, y_detrended, ls_frequencies)
-
-            power_mean = np.mean(ls_power)
-            power_std = np.std(ls_power)
-
-            sigma_3_level = power_mean + 3 * power_std
-            sigma_5_level = power_mean + 5 * power_std
-
-            # Send all data to preserve smoothness and integrity of the chart curve
-            state["fft_data"] = {
-                "labels": [float(p) for p in ls_periods],
-                "values": [float(v) for v in ls_power],
-                "sigmas": {
-                    "3sigma": float(sigma_3_level),
-                    "5sigma": float(sigma_5_level)
-                }
-            }
-    except Exception as e:
-        logger.exception("FFT error: %s", e)
-
-    # 2. Yearly spectrogram (waterfall matrix)
-    try:
-        spec_matrix = [[0.0] * 31 for _ in range(12)]
-        dates_extracted = _extract_dates(rows_fall)
-
-        target_year = datetime.datetime.now().year
-        if dates_extracted:
-            target_year = max(dates_extracted).year
-
+        max_intensity = 0.0
         for row in rows_fall:
             try:
-                if row["utc_date"].startswith(str(target_year)):
-                    dt = datetime.datetime.strptime(row["utc_date"], "%Y-%m-%d")
-                    m_idx = dt.month - 1
-                    d_idx = dt.day - 1
-                    spec_matrix[m_idx][d_idx] += float(row["lasting_ms"]) / 1000.0
+                dt = datetime.datetime.strptime(row["utc_date"], "%Y-%m-%d")
             except Exception:
-                pass
+                continue
 
-        max_val = 0.0
-        for m in range(12):
-            for d in range(31):
-                spec_matrix[m][d] = math.log1p(spec_matrix[m][d])
-                if spec_matrix[m][d] > max_val:
-                    max_val = spec_matrix[m][d]
+            yr = dt.year
+            if yr not in year_index:
+                continue
 
-        if max_val > 0:
-            for m in range(12):
-                for d in range(31):
-                    spec_matrix[m][d] = (spec_matrix[m][d] / max_val) * 100.0
+            row_idx = year_index[yr]
+            lon = _solar_longitude(dt)
+            col_idx = int(lon) % SOLAR_LONGITUDE_BINS
+            value = float(row["lasting_ms"]) / 1000.0
+
+            if spec_matrix[row_idx][col_idx] is None:
+                spec_matrix[row_idx][col_idx] = value
+            else:
+                spec_matrix[row_idx][col_idx] += value
+
+            if spec_matrix[row_idx][col_idx] > max_intensity:
+                max_intensity = spec_matrix[row_idx][col_idx]
+
+        # Square-root transform to compress the dominance of very strong showers
+        # (e.g. Perseids) while keeping typical events clearly visible.
+        sqrt_matrix = []
+        for row in spec_matrix:
+            sqrt_matrix.append([
+                (val ** 0.5) if val is not None else None
+                for val in row
+            ])
+
+        max_sqrt = max(v for row in sqrt_matrix for v in row if v is not None)
+        if max_sqrt > 0:
+            normalized = []
+            for row in sqrt_matrix:
+                norm_row = [
+                    round((val / max_sqrt) * 100.0, 1) if val is not None else None
+                    for val in row
+                ]
+                normalized.append(norm_row)
+            spec_matrix = normalized
 
         state["spectrogram_data"] = {
             "matrix": spec_matrix,
-            "year_label": str(target_year)
+            "years": year_list,
+            "showers": [{"name": name, "lon": lon} for name, lon in NORTHERN_SHOWERS]
         }
     except Exception as e:
         logger.exception("Spectrogram error: %s", e)
@@ -276,14 +297,6 @@ def update_dashboard_state():
         days_labels = [f"{d:02d}" for d in range(1, last_day + 1)]
         days_data = [mdata_map.get(d, 0) for d in days_labels]
 
-        ydata_map = defaultdict(int)
-        year_prefix = str(now.year)
-        for row in rows_fall:
-            if row["utc_date"].startswith(year_prefix):
-                ydata_map[row["utc_date"][5:7]] += 1
-        months_labels = [f"{m:02d}" for m in range(1, 13)]
-        months_data = [ydata_map.get(m, 0) for m in months_labels]
-
         state["stats"] = {
             "last_hour": hour_count, "today": today_count, "month": month_count,
             "last_time": last_time, "last_dur": last_dur
@@ -291,7 +304,6 @@ def update_dashboard_state():
         state["top_meteor"] = top_data
         state["charts"]["h24"] = {"labels": hours, "data": hours_data}
         state["charts"]["month"] = {"labels": days_labels, "data": days_data}
-        state["charts"]["year"] = {"labels": months_labels, "data": months_data}
 
         logger.info("[CRON] Dashboard state update successful.")
     except Exception as e:
@@ -317,6 +329,8 @@ def index():
 <meta charset="UTF-8">
 <title>Meteor Radar Dashboard</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-chart-matrix"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 body { background:#0b0f12; color:#e0e0e0; font-family:Arial, sans-serif; margin:0; padding:15px; }
@@ -330,6 +344,10 @@ h1 { color:#00ff88; text-align:center; margin-bottom:5px; font-size:2em; }
 #last_hour_val { color:#00ff88; } #today_val { color:#ff8800; } #month_val { color:#0088ff; }
 #last_val { font-size:30px; color:#ff44ff; font-weight:bold; text-align:center; }
 
+.spec-card { background:#151a1f; padding:20px; border-radius:10px; border:1px solid #222; display:block; width:100%; box-sizing:border-box; align-items:stretch; }
+.chart-title { margin:0 0 10px 0; font-size:14px; text-transform:uppercase; letter-spacing:1px; text-align:center; }
+.spec-title { font-size:18px; margin-bottom:12px; }
+
 .top-card { background: linear-gradient(145deg, #1a2026, #151a1f); border: 2px solid #00ff88; padding: 25px; border-radius: 15px; margin-bottom: 20px; position: relative; }
 .top-card h2 { color: #00ff88; margin-top: 0; text-transform: uppercase; letter-spacing: 2px; text-align: center; }
 .top-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 20px; text-align: center; }
@@ -339,14 +357,43 @@ h1 { color:#00ff88; text-align:center; margin-bottom:5px; font-size:2em; }
 
 canvas { width:100% !important; height:250px !important; }
 
-.spectrogram-container { width:100%; height:250px; display:flex; flex-direction:column; justify-content:space-between; box-sizing:border-box; background:#111; padding:5px; border-radius:5px;}
-.spec-row { display:flex; flex:1; width:100%; align-items:center; margin:1px 0; }
-.spec-label { width:40px; font-size:11px; color:#aaa; text-align:right; padding-right:8px; font-weight:bold; }
-.spec-bins { display:flex; flex:1; height:100%; gap:1px; }
-.spec-bin { flex:1; height:100%; background:#1a1a1a; border-radius:1px; }
-.spec-hours { display:flex; width:100%; padding-left:40px; justify-content:space-between; font-size:11px; color:#888; margin-top:6px; box-sizing:border-box;}
+.spectrogram-container { width:100%; max-width:100%; height:220px; display:flex; flex-direction:column; box-sizing:border-box; background:#151a1f; padding:5px; border-radius:5px; position:relative; overflow:hidden; }
+.spec-row { display:flex; flex:1; width:100%; align-items:center; margin:1px 0; position:relative; }
+.spec-label { width:44px; min-width:44px; font-size:12px; color:#aaa; text-align:right; padding-right:8px; font-weight:bold; white-space:nowrap; }
+.spec-bins { display:flex; flex:1; height:100%; gap:0; position:relative; overflow:hidden; }
+.spec-bin { flex:1; min-width:0; height:100%; background:#333; }
+.spec-bin.no-data { background:#333; }
+.spec-bin.has-data { background:#16161a; }
+.spec-shower-line { position:absolute; top:0; bottom:0; width:1px; background:#fff; z-index:10; pointer-events:none; box-shadow:0 0 2px rgba(0,0,0,0.8); }
+.spec-lon-scale { display:flex; width:calc(100% - 44px); margin-left:44px; justify-content:space-between; font-size:11px; color:#00ff88; margin-top:6px; box-sizing:border-box; }
+.spec-showers { display:flex; flex-wrap:wrap; gap:4px 14px; width:calc(100% - 44px); margin-left:44px; margin-top:8px; font-size:11px; color:#e0e0e0; box-sizing:border-box; }
+.spec-shower-item { display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
+.spec-shower-item::before { content:""; display:inline-block; width:10px; height:2px; background:var(--sc,#fff); }
+.spec-legend { width:100%; text-align:left; font-size:10px; color:#8a8f96; margin-top:6px; }
+.spec-legend .legend-key { display:inline-block; width:12px; height:12px; background:#333; border:1px solid #555; vertical-align:middle; margin-right:4px; }
 
-@media(max-width:768px){ .card .big{font-size:50px;} #last_val{font-size:20px;} }
+@media(max-width:768px){ .card .big{font-size:50px;} #last_val{font-size:20px;}
+    .spec-lon-scale{ font-size:9px; }
+    .spec-showers{ font-size:10px; gap:4px 8px; }
+    .spec-shower-item{ white-space:normal; }
+}  
+
+/* Tablets & monitors: lay everything in the viewport so no vertical scrolling is needed */
+@media(min-width:992px){
+    body { height:100vh; overflow:hidden; margin:0; display:flex; flex-direction:column; }
+    h1 { font-size:1.5em; margin-bottom:2px; }
+    .station-info { margin-bottom:8px; }
+    .grid, .top-card, .grid-2, .spec-card { margin-bottom:8px; }
+    canvas { height:210px !important; }
+    #spectrogram { height:230px !important; }
+    .card { padding:12px 16px; }
+    .card .big { font-size:44px; }
+    .top-card { padding:12px 20px; }
+    .top-grid { gap:10px; }
+    .top-item span { font-size:18px; }
+    .spec-card { padding:14px 18px; }
+    .spec-title { font-size:16px; }
+}
 </style>
 </head>
 <body>
@@ -373,28 +420,27 @@ canvas { width:100% !important; height:250px !important; }
     <div style="text-align:center; margin-top:15px; font-size:12px; color:#555;" id="top_date_info"></div>
 </div>
 
-<div class="grid">
-<div class="card"><canvas id="c24"></canvas></div>
-<div class="card"><canvas id="cm"></canvas></div>
-<div class="card"><canvas id="cy"></canvas></div>
-</div>
-
 <div class="grid-2">
     <div class="card">
-        <h3 style="color:#00ff88; margin:0 0 10px 0; font-size:14px; text-transform:uppercase; letter-spacing:1px;">Long-term Activity Periodicity (Lomb-Scargle Analysis)</h3>
-        <canvas id="cfft"></canvas>
+        <h3 class="chart-title" style="color:#00ff88;">Today (Hourly)</h3>
+        <canvas id="c24"></canvas>
     </div>
     <div class="card">
-        <h3 style="color:#ff007f; margin:0 0 10px 0; font-size:14px; text-transform:uppercase; letter-spacing:1px;">Yearly Meteor Shower Spectrogram (Waterfall) <span id="spec_year"></span></h3>
-        <div class="spectrogram-container" id="spectrogram"></div>
-        <div class="spec-hours">
-            <span>01 day</span><span>05</span><span>10</span><span>15</span><span>20</span><span>25</span><span>31 day</span>
-        </div>
+        <h3 class="chart-title" style="color:#ff8800;">Month (Daily)</h3>
+        <canvas id="cm"></canvas>
     </div>
+</div>
+
+<div class="card spec-card">
+    <h3 class="chart-title spec-title" style="color:#ff007f;">Yearly Meteor Shower Spectrogram</h3>
+    <canvas id="spectrogram"></canvas>
+    <div class="spec-legend"><span class="legend-key"></span>Grey = no data</div>
 </div>
 
 <script>
 let charts = {};
+// Enable vertical shower marker annotations (ChartAnnotation ships via CDN)
+if(typeof ChartAnnotation !== 'undefined') Chart.register(ChartAnnotation);
 const monthsLabels = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 function makeChart(id, labels, data, color, title){
@@ -414,7 +460,7 @@ function makeChart(id, labels, data, color, title){
             }]
         },
         options:{
-            plugins:{legend:{labels:{color:'#e0e0e0'}}},
+            plugins:{legend:{display:false}},
             responsive:true,
             maintainAspectRatio:false,
             scales:{
@@ -426,42 +472,164 @@ function makeChart(id, labels, data, color, title){
 }
 
 function getHeatmapColor(val) {
-    if(!val || val === 0) return '#16161a';
-    let r = Math.floor(Math.min(255, (val / 100) * 510));
-    let g = Math.floor(Math.min(255, 510 - (val / 100) * 510));
-    if (val > 50) { g = Math.floor(Math.min(255, (100 - val) * 5.1)); }
-    let b = Math.floor(Math.max(30, 255 - (val / 100) * 510));
+    if(val === null || val === undefined) return null; // no data
+    // Single blue color where intensity darkens it (more activity = darker)
+    let k = 1 - 0.8 * (val / 100);
+    k = Math.max(0.2, k);
+    let r = Math.round(102 * k);
+    let g = Math.round(153 * k);
+    let b = Math.round(255 * k);
     return `rgb(${r},${g},${b})`;
 }
 
+// Bright, clearly distinct color palette for meteor shower markers.
+// Deliberately excludes blue (data use a blue intensity scale) so markers never clash.
+const SHOWER_COLORS = ['#ff1a1a','#ff00ff','#ffff00','#00ffcc','#ff9900','#ff0066','#ccff00','#ff4d00','#7dff00','#ffd700'];
+
 function renderSpectrogram(specObject) {
-    const container = document.getElementById('spectrogram');
-    if(!container || !specObject || !specObject.matrix) return;
-    container.innerHTML = '';
+    if(!specObject || !specObject.matrix) return;
+    const years = specObject.years || [];
+    const canvas = document.getElementById('spectrogram');
+    if(!canvas) return;
 
-    specObject.matrix.forEach((row, mIdx) => {
-        const rowDiv = document.createElement('div');
-        rowDiv.className = 'spec-row';
-
-        const label = document.createElement('div');
-        label.className = 'spec-label';
-        label.innerText = monthsLabels[mIdx];
-        rowDiv.appendChild(label);
-
-        const binsDiv = document.createElement('div');
-        binsDiv.className = 'spec-bins';
-
-        row.forEach((val, dIdx) => {
-            const bin = document.createElement('div');
-            bin.className = 'spec-bin';
-            bin.style.backgroundColor = getHeatmapColor(val);
-            bin.title = `${monthsLabels[mIdx]} ${dIdx + 1}, Intensity: ${val.toFixed(1)}%`;
-            binsDiv.appendChild(bin);
+    // Build matrix data points (skip no-data cells)
+    const data = [];
+    specObject.matrix.forEach((row, rIdx) => {
+        const y = rIdx;  // row index 0..N as y coordinate
+        row.forEach((val, cIdx) => {
+            if(val !== null && val !== undefined) {
+                data.push({ x: cIdx, y: y, v: val });
+            }
         });
-
-        rowDiv.appendChild(binsDiv);
-        container.appendChild(rowDiv);
     });
+
+    // Build annotation lines for each meteor shower (vertical, all years),
+    // showing a tooltip with the shower name and its solar longitude on hover.
+    const annotations = {};
+    const showerMeta = specObject.showers || [];
+    showerMeta.forEach((sh, idx) => {
+        const color = SHOWER_COLORS[idx % SHOWER_COLORS.length];
+        annotations['shower_' + idx] = {
+            type: 'line',
+            xMin: sh.lon,
+            xMax: sh.lon,
+            borderColor: color,
+            borderWidth: 1,
+            borderDash: [],
+            label: { display: false },
+            enter(ctx) { showShowerTooltip(ctx, sh.name, sh.lon); },
+            leave(ctx) { hideShowerTooltip(ctx); }
+        };
+    });
+
+    const chartConfig = {
+        type: 'matrix',
+        data: {
+            datasets: [{
+                data: data,
+                width: (ctx) => ctx.chart.chartArea ? ctx.chart.chartArea.width / 360 : 1,
+                height: (ctx) => {
+                    const rows = specObject.matrix.length;
+                    return ctx.chart.chartArea ? ctx.chart.chartArea.height / rows : 1;
+                },
+                backgroundColor(ctx) {
+                    const v = ctx.raw ? ctx.raw.v : null;
+                    if(v === null || v === undefined) return '#333';
+                    return getHeatmapColor(v);
+                },
+                borderRadius: 0,
+                borderWidth: 0,
+                hoverBackgroundColor: '#666'
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                legend: { display: false },
+                annotation: { annotations: annotations },
+                tooltip: {
+                    callbacks: {
+                        label: (ctx) => {
+                            const raw = ctx.raw;
+                            if(!raw || raw.v === undefined) return 'No data';
+                            const year = years[raw.y] !== undefined ? years[raw.y] : raw.y;
+                            return year + ', λsol ' + raw.x + '°: ' + raw.v.toFixed(1) + '%';
+                        }
+                    }
+                }
+            },
+            scales: {
+                x: {
+                    type: 'linear',
+                    min: 0,
+                    max: 360,
+                    ticks: {
+                        color: '#888',
+                        stepSize: 30,
+                        callback: (v) => v === 360 ? '360°' : v + '°'
+                    },
+                    grid: { color: '#222' }
+                },
+                y: {
+                    type: 'linear',
+                    min: -0.5,
+                    max: specObject.matrix.length - 0.5,
+                    reverse: true,  // row 0 (current year) at top
+                    ticks: {
+                        color: '#888',
+                        stepSize: 1,
+                        callback: (v) => {
+                            const i = Math.round(v);
+                            return years[i] !== undefined ? years[i] : '';
+                        }
+                    },
+                    grid: { color: '#222' }
+                }
+            }
+        }
+    };
+
+    if(charts.spec) {
+        charts.spec.data = chartConfig.data;
+        charts.spec.config.options.scales = chartConfig.options.scales;
+        charts.spec.config.options.plugins.annotation.annotations = annotations;
+        charts.spec.update();
+    } else {
+        charts.spec = new Chart(canvas, chartConfig);
+    }
+}
+
+// Show a small tooltip at the shower line with its name and solar longitude.
+function showShowerTooltip(ctx, name, lon) {
+    const chart = ctx.chart;
+    if(!chart || !chart.tooltip) return;
+    const tooltip = chart.tooltip;
+    tooltip.setActiveElements([], {x: 0, y: 0});
+    tooltip.setModel({
+        opacity: 1,
+        caretX: ctx.element ? ctx.element.x : (chart.chartArea.left + chart.chartArea.width / 2),
+        caretY: chart.chartArea.top + chart.chartArea.height / 2,
+        title: [],
+        beforeBody: [],
+        body: [{lines: [name + ' — λsol ' + lon + '°']}],
+        afterBody: [],
+        footer: [],
+        labelColors: [],
+        labelTextColors: [],
+        dataPoints: []
+    });
+    tooltip.update();
+    chart.draw();
+}
+
+function hideShowerTooltip(ctx) {
+    const chart = ctx.chart;
+    if(!chart || !chart.tooltip) return;
+    chart.tooltip.setActiveElements([], {x: 0, y: 0});
+    chart.tooltip.setModel({ opacity: 0 });
+    chart.tooltip.update();
+    chart.draw();
 }
 
 function update(){
@@ -488,79 +656,29 @@ function update(){
 
         if(!charts.cm) charts.cm=makeChart('cm', d.charts.month.labels, d.charts.month.data, '#ff8800', 'Month (Daily)');
         else { charts.cm.data.labels=d.charts.month.labels; charts.cm.data.datasets[0].data=d.charts.month.data; charts.cm.update(); }
+    });
+}
 
-        if(!charts.cy) charts.cy=makeChart('cy', d.charts.year.labels, d.charts.year.data, '#0088ff', 'Year (Monthly)');
-        else { charts.cy.data.labels=d.charts.year.labels; charts.cy.data.datasets[0].data=d.charts.year.data; charts.cy.update(); }
-
-        if(d.fft_data && d.fft_data.labels && d.fft_data.labels.length > 0) {
-            const labels = d.fft_data.labels;
-            const values = d.fft_data.values;
-            const sigmas = d.fft_data.sigmas;
-
-            const data3sigma = labels.map(() => sigmas['3sigma']);
-            const data5sigma = labels.map(() => sigmas['5sigma']);
-
-            if(!charts.cfft) {
-                charts.cfft = new Chart(document.getElementById('cfft'), {
-                    type: 'line',
-                    data: {
-                        labels: labels,
-                        datasets: [
-                            { label: 'Spectral Power', data: values, borderColor: '#ab47bc', fill: false, pointRadius: 0, borderWidth: 1 },
-                            { label: '3σ Level', data: data3sigma, borderColor: '#ffca28', borderDash: [5,5], pointRadius: 0, borderWidth: 1 },
-                            { label: '5σ Level', data: data5sigma, borderColor: '#ef5350', borderDash: [5,5], pointRadius: 0, borderWidth: 1 }
-                        ]
-                    },
-                    options: {
-                        responsive: true,
-                        maintainAspectRatio: false,
-                        plugins: { legend: { labels: { color: '#e0e0e0' } } },
-                        scales: {
-                            y: { beginAtZero: true, ticks: { color: '#888' }, grid: { color: '#222' } },
-                            x: { 
-                                type: 'logarithmic',
-                                ticks: { 
-                                    color: '#00ff88',
-                                    callback: function(v) {
-                                        let num = Number(v);
-                                        if (num < 1.0) return (num * 24).toFixed(1) + 'h';
-                                        if (num >= 28.0 && num < 365.0) return (num / 30.44).toFixed(1) + 'm';
-                                        if (num >= 365.0) return (num / 365.0).toFixed(1) + 'y';
-                                        return num.toFixed(1) + 'd';
-                                    }
-                                },
-                                grid: { color: '#222' }
-                            }
-                        }
-                    }
-                });
-            } else { 
-                charts.cfft.data.labels = labels;
-                charts.cfft.data.datasets[0].data = values;
-                charts.cfft.data.datasets[1].data = data3sigma;
-                charts.cfft.data.datasets[2].data = data5sigma;
-                charts.cfft.update(); 
-            }
-        }
-        else if(charts.cfft) {
-            charts.cfft.data.labels = [];
-            charts.cfft.data.datasets[0].data = [];
-            charts.cfft.data.datasets[1].data = [];
-            charts.cfft.data.datasets[2].data = [];
-            charts.cfft.update();
-        }
-
-        if(d.spectrogram_data && d.spectrogram_data.matrix) {
-            document.getElementById('spec_year').innerText = d.spectrogram_data.year_label ? ("(" + d.spectrogram_data.year_label + ")") : "";
+// Spectrogram refreshes only every 15 minutes (matching the backend cron),
+// so it always reflects the latest newly loaded records.
+function updateSpectrogram(){
+    fetch('/api/data').then(r=>r.json()).then(d=>{
+        if(d && d.spectrogram_data && d.spectrogram_data.matrix) {
             renderSpectrogram(d.spectrogram_data);
         }
     });
 }
 
-// Refresh interval: the backend recomputes state every 15 minutes.
-// A 60s frontend poll keeps the UI fresh without excessive requests.
+// Refresh intervals:
+//  - update() runs every 60s (hourly/monthly charts & stats).
+//  - updateSpectrogram() runs every 15 min, right after the backend cron pulls
+//    the latest records, so the spectrogram always shows the newest data.
 setInterval(update, 60000);
 update();
+
+setInterval(updateSpectrogram, 15 * 60 * 1000);
+// Fire the first spectrogram refresh shortly after page load so we never show stale data.
+setTimeout(updateSpectrogram, 1000);
 </script>
 </body>
 </html>
