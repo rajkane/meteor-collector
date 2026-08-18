@@ -33,6 +33,9 @@ logs/
 .DS_Store
 Thumbs.db
 
+# === Artefakty / dočasné súbory ===
+*@*
+
 # === Flask / Python build ===
 *.egg-info/
 .eggs/
