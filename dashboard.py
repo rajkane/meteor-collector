@@ -744,9 +744,19 @@ function openBinModal(rowIdx, colIdx, year){
         .then(d => {
             const meteors = (d && d.meteors) ? d.meteors : [];
             if(!meteors.length){
+                title.innerText = 'Meteors  ·  ' + year + '  ·  λsol ' + colIdx + '°  ·  0 records';
                 empty.style.display = 'block';
                 return;
             }
+            // Date range + record count from the records themselves.
+            const dates = meteors.map(m => m.date).filter(Boolean).sort();
+            let dateInfo = '';
+            if(dates.length){
+                const first = dates[0];
+                const last = dates[dates.length - 1];
+                dateInfo = '  ·  ' + first + (last && last !== first ? ' → ' + last : '');
+            }
+            title.innerText = 'Meteors  ·  ' + year + '  ·  λsol ' + colIdx + '°  ·  ' + meteors.length + ' records' + dateInfo;
             meteors.forEach(m => {
                 const tr = document.createElement('tr');
                 const dateTxt = document.createElement('td');
