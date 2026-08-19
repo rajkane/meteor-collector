@@ -194,8 +194,7 @@ def calculate_fft_and_spectrogram(rows_fall):
                 "lasting_ms": float(row["lasting_ms"]),
                 "peaks_count": row["peaks_count"],
                 "freq_shift": row["freq_shift"],
-                "snr": row["max_snr"],
-                "speed": row["LOS_speed"]
+                "snr": row["max_snr"]
             })
 
         # Square-root transform to compress the dominance of very strong showers
@@ -253,8 +252,12 @@ def update_dashboard_state():
         return
 
     try:
-        shutil.copy2(DB_PATH, DB_TEMP)
-        conn = sqlite3.connect(DB_TEMP)
+
+
+        # Connect directly to the live database. We only read new rows
+        # (id > last_processed_id), so there is no need to copy the whole file.
+        # SQLite handles concurrent reads safely while the collector writes.
+        conn = sqlite3.connect(DB_PATH, timeout=30)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
 
@@ -519,7 +522,7 @@ canvas { width:100% !important; height:250px !important; }
                 <thead>
                     <tr>
                         <th>ID</th><th>Date (UTC)</th><th>Time</th><th>Dur. (ms)</th>
-                        <th>Dopp. (Hz)</th><th>SNR (dB)</th><th>LOS (km/s)</th><th>Peaks</th>
+                        <th>Dopp. (Hz)</th><th>SNR (dB)</th><th>Peaks</th>
                     </tr>
                 </thead>
                 <tbody></tbody>
@@ -769,7 +772,6 @@ function openBinModal(rowIdx, colIdx, year){
                     m.lasting_ms !== undefined ? Math.round(m.lasting_ms) : '-',
                     m.freq_shift !== undefined ? m.freq_shift : '-',
                     m.snr !== undefined ? m.snr : '-',
-                    m.speed !== undefined ? m.speed : '-',
                     m.peaks_count !== undefined ? m.peaks_count : '-'
                 ];
                 tds.forEach(val => {
