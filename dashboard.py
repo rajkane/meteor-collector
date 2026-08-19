@@ -63,18 +63,21 @@ SPECTROGRAM_YEARS = 5  # Number of years shown on the vertical axis
 SOLAR_LONGITUDE_BINS = 360  # Lambda_sol range 0-360 degrees on the horizontal axis
 
 # Major Northern-Hemisphere meteor showers: (name, solar longitude [deg])
+# Sorted by ascending solar longitude for a logical legend/line order.
 NORTHERN_SHOWERS = [
-    ("Quadrantids", 283.16),
-    ("Lyrids", 32.32),
-    ("Eta Aquariids", 45.5),
+    ("Lyrids", 32.4),
     ("Arietids", 76.0),
     ("Zeta Perseids", 78.0),
-    ("Perseids", 139.0),
-    ("Orionids", 208.5),
-    ("Leonids", 235.27),
-    ("Northern Taurids", 230.0),
-    ("Geminids", 262.0),
-    ("Ursids", 270.7),
+    ("Alpha Cepheids", 103.0),
+    ("Perseids", 139.8),
+    ("Draconids", 197.0),
+    ("Orionids", 208.0),
+    ("Southern Taurids", 218.0),
+    ("Northern Taurids", 224.0),
+    ("Leonids", 235.3),
+    ("Geminids", 262.2),
+    ("Ursids", 270.5),
+    ("Quadrantids", 283.2),
 ]
 
 
@@ -193,6 +196,7 @@ def calculate_fft_and_spectrogram(rows_fall):
                     "date": row["utc_date"],
                     "time": row["utc_time"],
                     "lasting_ms": float(row["lasting_ms"]),
+                    "peaks_count": row["peaks_count"],
                     "freq_shift": row["freq_shift"],
                     "snr": row["max_snr"],
                     "speed": row["LOS_speed"]
@@ -364,9 +368,9 @@ h1 { color:#00ff88; text-align:center; margin-bottom:5px; font-size:2em; }
 .spec-card { background:#151a1f; padding:20px; border-radius:10px; border:1px solid #222; display:block; width:100%; box-sizing:border-box; align-items:stretch; position:relative; }
 .spec-body { display:flex; gap:15px; width:100%; }
 #spectrogram { flex:1; min-width:0; }
-.shower-legend { display:flex; flex-direction:column; gap:4px; padding-top:5px; min-width:150px; font-size:11px; color:#e0e0e0; box-sizing:border-box; line-height:1.3; }
-.shower-legend .legend-row { display:flex; align-items:center; gap:6px; white-space:nowrap; }
-.shower-legend .legend-swatch { display:inline-block; width:11px; height:3px; flex:0 0 auto; }
+.shower-legend { display:flex; flex-direction:column; gap:2px; padding-top:3px; min-width:120px; font-size:10px; color:#e0e0e0; box-sizing:border-box; line-height:1.2; }
+.shower-legend .legend-row { display:flex; align-items:center; gap:5px; white-space:nowrap; }
+.shower-legend .legend-swatch { display:inline-block; width:9px; height:2px; flex:0 0 auto; }
 .chart-title { margin:0 0 10px 0; font-size:14px; text-transform:uppercase; letter-spacing:1px; text-align:center; }
 .spec-title { font-size:18px; margin-bottom:12px; }
 
@@ -598,6 +602,7 @@ function renderSpectrogram(specObject) {
                                 if(typeof det.freq_shift === 'number') lines.push('Doppler shift: ' + det.freq_shift + ' Hz');
                                 if(typeof det.snr === 'number') lines.push('Max SNR: ' + det.snr + ' dB');
                                 if(typeof det.speed === 'number') lines.push('LOS speed: ' + det.speed + ' km/s');
+                                if(typeof det.peaks_count === 'number') lines.push('Peak count: ' + det.peaks_count);
                             } else {
                                 lines.push('No detection details');
                             }
