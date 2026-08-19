@@ -62,6 +62,11 @@ NON_METEOR_LOW_PEAK_RATIO = 0.20
 SPECTROGRAM_YEARS = 5  # Number of years shown on the vertical axis
 SOLAR_LONGITUDE_BINS = 360  # Lambda_sol range 0-360 degrees on the horizontal axis
 
+# Spectrogram bin details: _bin_details[row_idx][col_idx] = {"count":N, "meteors":[{...}, ...]}.
+# Filled by calculate_fft_and_spectrogram and served on-demand by /api/bin.
+_bin_details = [[None] * SOLAR_LONGITUDE_BINS for _ in range(SPECTROGRAM_YEARS)]
+_bin_years = []
+
 # Major Northern-Hemisphere meteor showers: (name, solar longitude [deg])
 # Sorted by ascending solar longitude for a logical legend/line order.
 NORTHERN_SHOWERS = [
@@ -162,12 +167,11 @@ def calculate_fft_and_spectrogram(rows_fall):
         year_list = [max_year - i for i in range(SPECTROGRAM_YEARS)]
         year_index = {yr: idx for idx, yr in enumerate(year_list)}
 
-        # Row-major matrix: [year_row][solar_longitude_bin]
-        spec_matrix = [[None] * SOLAR_LONGITUDE_BINS for _ in range(SPECTROGRAM_YEARS)]
-        # Parallel matrix holding details of the strongest event in each bin
-        detail_matrix = [[None] * SOLAR_LONGITUDE_BINS for _ in range(SPECTROGRAM_YEARS)]
+        # Row-major matrix: [year_row][solar_longitude_bin] holding EVENT COUNT.
+        count_matrix = [[0] * SOLAR_LONGITUDE_BINS for _ in range(SPECTROGRAM_YEARS)]
+        # Parallel matrix holding the list of meteor records per bin.
+        bin_meteors = [[[] for _ in range(SOLAR_LONGITUDE_BINS)] for _ in range(SPECTROGRAM_YEARS)]
 
-        max_intensity = 0.0
         for row in rows_fall:
             try:
                 dt = datetime.datetime.strptime(row["utc_date"], "%Y-%m-%d")
@@ -181,37 +185,26 @@ def calculate_fft_and_spectrogram(rows_fall):
             row_idx = year_index[yr]
             lon = _solar_longitude(dt)
             col_idx = int(lon) % SOLAR_LONGITUDE_BINS
-            value = float(row["lasting_ms"]) / 1000.0
 
-            if spec_matrix[row_idx][col_idx] is None:
-                spec_matrix[row_idx][col_idx] = value
-            else:
-                spec_matrix[row_idx][col_idx] += value
-
-            # Keep details of the longest-lasting event in this bin
-            cur_det = detail_matrix[row_idx][col_idx]
-            if cur_det is None or float(row["lasting_ms"]) > cur_det["lasting_ms"]:
-                detail_matrix[row_idx][col_idx] = {
-                    "id": row["id"],
-                    "date": row["utc_date"],
-                    "time": row["utc_time"],
-                    "lasting_ms": float(row["lasting_ms"]),
-                    "peaks_count": row["peaks_count"],
-                    "freq_shift": row["freq_shift"],
-                    "snr": row["max_snr"],
-                    "speed": row["LOS_speed"]
-                }
-
-            if spec_matrix[row_idx][col_idx] > max_intensity:
-                max_intensity = spec_matrix[row_idx][col_idx]
+            count_matrix[row_idx][col_idx] += 1
+            bin_meteors[row_idx][col_idx].append({
+                "id": row["id"],
+                "date": row["utc_date"],
+                "time": row["utc_time"],
+                "lasting_ms": float(row["lasting_ms"]),
+                "peaks_count": row["peaks_count"],
+                "freq_shift": row["freq_shift"],
+                "snr": row["max_snr"],
+                "speed": row["LOS_speed"]
+            })
 
         # Square-root transform to compress the dominance of very strong showers
         # (e.g. Perseids) while keeping typical events clearly visible.
         sqrt_matrix = []
-        for row in spec_matrix:
+        for row in count_matrix:
             sqrt_matrix.append([
-                (val ** 0.5) if val is not None else None
-                for val in row
+                (v ** 0.5) if v else None
+                for v in row
             ])
 
         max_sqrt = max(v for row in sqrt_matrix for v in row if v is not None)
@@ -219,18 +212,32 @@ def calculate_fft_and_spectrogram(rows_fall):
             normalized = []
             for row in sqrt_matrix:
                 norm_row = [
-                    round((val / max_sqrt) * 100.0, 1) if val is not None else None
-                    for val in row
+                    round((v / max_sqrt) * 100.0, 1) if v is not None else None
+                    for v in row
                 ]
                 normalized.append(norm_row)
-            spec_matrix = normalized
+            count_matrix = normalized
 
         state["spectrogram_data"] = {
-            "matrix": spec_matrix,
-            "details": detail_matrix,
+            "matrix": count_matrix,
             "years": year_list,
             "showers": [{"name": name, "lon": lon} for name, lon in NORTHERN_SHOWERS]
         }
+
+        # Store per-bin meteor lists for the on-demand /api/bin endpoint.
+        global _bin_details, _bin_years
+        bin_meteors_clean = []
+        for r in range(SPECTROGRAM_YEARS):
+            row_entry = []
+            for c in range(SOLAR_LONGITUDE_BINS):
+                meteors = bin_meteors[r][c]
+                row_entry.append(
+                    {"year": year_list[r], "lon": round(float(c), 1), "count": len(meteors), "meteors": meteors}
+                    if meteors else None
+                )
+            bin_meteors_clean.append(row_entry)
+        _bin_details = bin_meteors_clean
+        _bin_years = year_list
     except Exception as e:
         logger.exception("Spectrogram error: %s", e)
 
@@ -341,6 +348,24 @@ def api():
     return jsonify(state)
 
 
+@app.route("/api/bin")
+def api_bin():
+    """Return details of all meteors in a single spectrogram bin (on-demand)."""
+    from flask import request
+    try:
+        r = int(request.args.get("r", -1))
+        c = int(request.args.get("c", -1))
+    except (TypeError, ValueError):
+        return jsonify({"error": "bad params"}), 400
+    if r < 0 or r >= SPECTROGRAM_YEARS or c < 0 or c >= SOLAR_LONGITUDE_BINS:
+        return jsonify({"error": "out of range"}), 400
+    entry = _bin_details[r][c]
+    if entry is None:
+        return jsonify({"year": _bin_years[r] if r < len(_bin_years) else r,
+                        "lon": float(c), "count": 0, "meteors": []})
+    return jsonify(entry)
+
+
 @app.route("/")
 def index():
     return render_template_string("""
@@ -397,6 +422,19 @@ canvas { width:100% !important; height:250px !important; }
 .spec-shower-item::before { content:""; display:inline-block; width:10px; height:2px; background:var(--sc,#fff); }
 .spec-legend { width:100%; text-align:left; font-size:10px; color:#8a8f96; margin-top:6px; }
 .spec-legend .legend-key { display:inline-block; width:12px; height:12px; background:#333; border:1px solid #555; vertical-align:middle; margin-right:4px; }
+
+.modal-overlay { position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.7); z-index:1000; display:flex; align-items:center; justify-content:center; }
+.modal-box { background:#151a1f; border:2px solid #00ff88; border-radius:10px; max-width:860px; width:92%; max-height:80vh; display:flex; flex-direction:column; box-shadow:0 0 25px rgba(0,255,136,0.25); }
+.modal-header { display:flex; justify-content:space-between; align-items:center; padding:12px 16px; border-bottom:1px solid #222; color:#00ff88; font-weight:bold; font-size:16px; }
+.modal-close { background:none; border:none; color:#fff; font-size:24px; cursor:pointer; line-height:1; }
+.modal-close:hover { color:#00ff88; }
+.modal-body { padding:12px 16px; overflow-y:auto; }
+#binTable { width:100%; border-collapse:collapse; font-size:12px; }
+#binTable th, #binTable td { border:1px solid #222; padding:6px 8px; text-align:left; }
+#binTable th { background:#1d242a; color:#00ff88; position:sticky; top:0; }
+#binTable td { color:#e0e0e0; }
+#binTable tr:hover td { background:#1d242a; }
+.bin-empty { color:#8a8f96; text-align:center; padding:20px; font-size:13px; }
 
 @media(max-width:768px){ .card .big{font-size:50px;} #last_val{font-size:20px;}
     .spec-lon-scale{ font-size:9px; }
@@ -469,6 +507,28 @@ canvas { width:100% !important; height:250px !important; }
     <div class="spec-legend"><span class="legend-key"></span>Grey = no data</div>
 </div>
 
+<!-- Bin detail modal -->
+<div id="binModal" class="modal-overlay" style="display:none;" onclick="if(event.target===this)closeBinModal()">
+    <div class="modal-box">
+        <div class="modal-header">
+            <span id="binModalTitle">Meteors</span>
+            <button class="modal-close" onclick="closeBinModal()">&times;</button>
+        </div>
+        <div class="modal-body">
+            <table id="binTable">
+                <thead>
+                    <tr>
+                        <th>ID</th><th>Date (UTC)</th><th>Time</th><th>Dur. (ms)</th>
+                        <th>Dopp. (Hz)</th><th>SNR (dB)</th><th>LOS (km/s)</th><th>Peaks</th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+            <div id="binEmpty" class="bin-empty">No meteors in this bin.</div>
+        </div>
+    </div>
+</div>
+
 <script>
 let charts = {};
 // Enable vertical shower marker annotations (ChartAnnotation ships via CDN)
@@ -530,13 +590,11 @@ function renderSpectrogram(specObject) {
 
     // Build matrix data points (skip no-data cells)
     const data = [];
-    const details = specObject.details || [];
     specObject.matrix.forEach((row, rIdx) => {
         const y = rIdx;  // row index 0..N as y coordinate
         row.forEach((val, cIdx) => {
             if(val !== null && val !== undefined) {
-                const d = details[rIdx] ? details[rIdx][cIdx] : null;
-                data.push({ x: cIdx, y: y, v: val, det: d || null });
+                data.push({ x: cIdx, y: y, v: val });
             }
         });
     });
@@ -580,6 +638,14 @@ function renderSpectrogram(specObject) {
         options: {
             responsive: true,
             maintainAspectRatio: false,
+            onClick: (evt, activeEls) => {
+                if(activeEls && activeEls.length && data.length) {
+                    const raw = data[activeEls[0].index];
+                    if(raw && raw.v !== undefined) {
+                        openBinModal(raw.y, raw.x, years[raw.y]);
+                    }
+                }
+            },
             plugins: {
                 legend: { display: false },
                 annotation: { annotations: annotations },
@@ -594,19 +660,7 @@ function renderSpectrogram(specObject) {
                         label: (ctx) => {
                             const raw = ctx.raw;
                             if(!raw || raw.v === undefined) return ['No data'];
-                            const lines = ['Intensity: ' + raw.v.toFixed(1) + '%'];
-                            const det = raw.det;
-                            if(det) {
-                                lines.push('ID: #' + det.id + '  (' + det.date + ' ' + (det.time||'').slice(0,12) + ' UTC)');
-                                lines.push('Duration: ' + Math.round(det.lasting_ms) + ' ms');
-                                if(typeof det.freq_shift === 'number') lines.push('Doppler shift: ' + det.freq_shift + ' Hz');
-                                if(typeof det.snr === 'number') lines.push('Max SNR: ' + det.snr + ' dB');
-                                if(typeof det.speed === 'number') lines.push('LOS speed: ' + det.speed + ' km/s');
-                                if(typeof det.peaks_count === 'number') lines.push('Peak count: ' + det.peaks_count);
-                            } else {
-                                lines.push('No detection details');
-                            }
-                            return lines;
+                            return ['Intensity: ' + raw.v.toFixed(1) + '%'];
                         }
                     }
                 }
@@ -674,7 +728,56 @@ function renderSpectrogram(specObject) {
     }
 }
 
-// Show a small tooltip at the shower line with its name and solar longitude.
+// ---- Bin detail modal (click on a spectrogram cell) ----
+function openBinModal(rowIdx, colIdx, year){
+    const modal = document.getElementById('binModal');
+    const title = document.getElementById('binModalTitle');
+    const tbody = document.querySelector('#binTable tbody');
+    const empty = document.getElementById('binEmpty');
+    title.innerText = 'Meteors  ·  ' + year + '  ·  λsol ' + colIdx + '°';
+    tbody.innerHTML = '';
+    empty.style.display = 'none';
+    modal.style.display = 'flex';
+
+    fetch('/api/bin?r=' + rowIdx + '&c=' + colIdx)
+        .then(r => r.json())
+        .then(d => {
+            const meteors = (d && d.meteors) ? d.meteors : [];
+            if(!meteors.length){
+                empty.style.display = 'block';
+                return;
+            }
+            meteors.forEach(m => {
+                const tr = document.createElement('tr');
+                const dateTxt = document.createElement('td');
+                dateTxt.innerText = m.date || '-';
+                dateTxt.setAttribute('title', m.time || '');
+                const tds = [
+                    m.id,
+                    dateTxt,
+                    (m.time||'').slice(0,12),
+                    m.lasting_ms !== undefined ? Math.round(m.lasting_ms) : '-',
+                    m.freq_shift !== undefined ? m.freq_shift : '-',
+                    m.snr !== undefined ? m.snr : '-',
+                    m.speed !== undefined ? m.speed : '-',
+                    m.peaks_count !== undefined ? m.peaks_count : '-'
+                ];
+                tds.forEach(val => {
+                    const td = document.createElement('td');
+                    if(val && val.nodeType) td.appendChild(val);
+                    else td.innerText = val;
+                    tr.appendChild(td);
+                });
+                tbody.appendChild(tr);
+            });
+        })
+        .catch(() => { empty.innerText = 'Error loading bin data'; empty.style.display = 'block'; });
+}
+
+function closeBinModal(){
+    document.getElementById('binModal').style.display = 'none';
+}
+
 function update(){
     fetch('/api/data').then(r=>r.json()).then(d=>{
         if(!d) return;
