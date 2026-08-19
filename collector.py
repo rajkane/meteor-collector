@@ -46,7 +46,8 @@ def init_db():
     required_columns = {
         "lasting_scans": "INTEGER",
         "freq_shift": "INTEGER",
-        "max_snr": "REAL"
+        "max_snr": "REAL",
+        "LOS_speed": "REAL"
     }
 
     for col_name, col_type in required_columns.items():
@@ -193,15 +194,21 @@ def main():
                         # Store time with millisecond precision (truncated to 3 digits)
                         time_str = event_start_time.strftime("%H:%M:%S.%f")[:-3]
 
+                        # Radial (line-of-sight) velocity derived from the Doppler shift.
+                        # Positive LOS speed = echo approaching, negative = receding.
+                        speed_of_light = 299792458.0
+                        lambda_m = speed_of_light / TARGET_FREQ_HZ
+                        los_speed = (dominant_freq_shift * lambda_m) / 2.0  # [m/s]
+
                         # Write measured event parameters to SQLite
                         conn = sqlite3.connect(DB_PATH)
                         cur = conn.cursor()
                         cur.execute("""
                             INSERT INTO automatic_data 
-                            (utc_date, utc_time, event_status, lasting_ms, peaks_count, lasting_scans, freq_shift, max_snr)
-                            VALUES (?, ?, 'Fall', ?, ?, ?, ?, ?)
+                            (utc_date, utc_time, event_status, lasting_ms, peaks_count, lasting_scans, freq_shift, max_snr, LOS_speed)
+                            VALUES (?, ?, 'Fall', ?, ?, ?, ?, ?, ?)
                         """, (date_str, time_str, duration_ms, total_peaks_detected, scans_count, dominant_freq_shift,
-                              round(max_snr_in_event, 2)))
+                              round(max_snr_in_event, 2), round(los_speed / 1000.0, 2)))
                         conn.commit()
                         conn.close()
 
@@ -211,6 +218,7 @@ def main():
                         print(f"  ├─ Peak SNR   : {max_snr_in_event:.2f} dB")
                         print(
                             f"  ├─ Doppler    : {dominant_freq_shift:+d} Hz (Echo Freq: {(TARGET_FREQ_HZ + dominant_freq_shift) / 1e6:.6f} MHz)")
+                        print(f"  ├─ LOS Speed  : {los_speed / 1000.0:+.2f} km/s")
                         print(f"  └─ Peak Count : {total_peaks_detected}")
                         print("=" * 70 + "\n", flush=True)
 
