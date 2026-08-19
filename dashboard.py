@@ -391,17 +391,14 @@ canvas { width:100% !important; height:250px !important; }
     h1 { font-size:1.5em; margin-bottom:2px; }
     .station-info { margin-bottom:6px; }
     .grid, .top-card { margin-bottom:8px; }
-    #spectrogram { height:auto !important; width:100% !important; }
-    .grid-2 canvas { height:auto !important; }
-    canvas:not(#spectrogram) { height:auto !important; }
+    #spectrogram { height:auto !important; width:100% !important; flex:1; min-height:0; }
+    .grid-2 canvas { height:240px !important; }
     .card { padding:12px 16px; }
     .card .big { font-size:44px; }
     .top-card { padding:12px 20px; }
     .top-grid { gap:10px; }
     .top-item span { font-size:18px; }
-    .grid-2 { flex:1 1 auto; min-height:0; align-items:stretch; }
-    .grid-2 .card { height:100%; }
-    .spec-card { padding:14px 18px; display:flex; flex-direction:column; flex:1; min-height:0; }
+    .spec-card { padding:14px 18px; display:flex; flex-direction:column; flex:1 1 auto; min-height:0; }
     .spec-body { flex:1; min-height:0; }
     .spec-title { font-size:15px; }
 }
