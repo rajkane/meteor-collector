@@ -72,6 +72,7 @@ NORTHERN_SHOWERS = [
     ("Perseids", 139.0),
     ("Orionids", 208.5),
     ("Leonids", 235.27),
+    ("Northern Taurids", 230.0),
     ("Geminids", 262.0),
     ("Ursids", 270.7),
 ]
@@ -160,6 +161,8 @@ def calculate_fft_and_spectrogram(rows_fall):
 
         # Row-major matrix: [year_row][solar_longitude_bin]
         spec_matrix = [[None] * SOLAR_LONGITUDE_BINS for _ in range(SPECTROGRAM_YEARS)]
+        # Parallel matrix holding details of the strongest event in each bin
+        detail_matrix = [[None] * SOLAR_LONGITUDE_BINS for _ in range(SPECTROGRAM_YEARS)]
 
         max_intensity = 0.0
         for row in rows_fall:
@@ -181,6 +184,19 @@ def calculate_fft_and_spectrogram(rows_fall):
                 spec_matrix[row_idx][col_idx] = value
             else:
                 spec_matrix[row_idx][col_idx] += value
+
+            # Keep details of the longest-lasting event in this bin
+            cur_det = detail_matrix[row_idx][col_idx]
+            if cur_det is None or float(row["lasting_ms"]) > cur_det["lasting_ms"]:
+                detail_matrix[row_idx][col_idx] = {
+                    "id": row["id"],
+                    "date": row["utc_date"],
+                    "time": row["utc_time"],
+                    "lasting_ms": float(row["lasting_ms"]),
+                    "freq_shift": row["freq_shift"],
+                    "snr": row["max_snr"],
+                    "speed": row["LOS_speed"]
+                }
 
             if spec_matrix[row_idx][col_idx] > max_intensity:
                 max_intensity = spec_matrix[row_idx][col_idx]
@@ -207,6 +223,7 @@ def calculate_fft_and_spectrogram(rows_fall):
 
         state["spectrogram_data"] = {
             "matrix": spec_matrix,
+            "details": detail_matrix,
             "years": year_list,
             "showers": [{"name": name, "lon": lon} for name, lon in NORTHERN_SHOWERS]
         }
@@ -347,9 +364,9 @@ h1 { color:#00ff88; text-align:center; margin-bottom:5px; font-size:2em; }
 .spec-card { background:#151a1f; padding:20px; border-radius:10px; border:1px solid #222; display:block; width:100%; box-sizing:border-box; align-items:stretch; position:relative; }
 .spec-body { display:flex; gap:15px; width:100%; }
 #spectrogram { flex:1; min-width:0; }
-.shower-legend { display:flex; flex-direction:column; gap:6px; padding-top:5px; min-width:170px; font-size:12px; color:#e0e0e0; box-sizing:border-box; }
-.shower-legend .legend-row { display:flex; align-items:center; gap:7px; white-space:nowrap; }
-.shower-legend .legend-swatch { display:inline-block; width:12px; height:3px; flex:0 0 auto; }
+.shower-legend { display:flex; flex-direction:column; gap:4px; padding-top:5px; min-width:150px; font-size:11px; color:#e0e0e0; box-sizing:border-box; line-height:1.3; }
+.shower-legend .legend-row { display:flex; align-items:center; gap:6px; white-space:nowrap; }
+.shower-legend .legend-swatch { display:inline-block; width:11px; height:3px; flex:0 0 auto; }
 .chart-title { margin:0 0 10px 0; font-size:14px; text-transform:uppercase; letter-spacing:1px; text-align:center; }
 .spec-title { font-size:18px; margin-bottom:12px; }
 
@@ -484,18 +501,22 @@ function makeChart(id, labels, data, color, title){
 
 function getHeatmapColor(val) {
     if(val === null || val === undefined) return null; // no data
-    // Single blue color where intensity darkens it (more activity = darker)
-    let k = 1 - 0.8 * (val / 100);
-    k = Math.max(0.2, k);
+    // Single blue color: minimum activity = dark, maximum activity = light.
+    // Uses a smooth (sigmoid-like) curve so neighbouring intensities blend gently.
+    let t = val / 100;
+    t = Math.min(1, Math.max(0, t));
+    // smoothstep for a softer ramp around the low/medium intensities
+    t = t * t * (3 - 2 * t);
+    let k = 0.18 + 0.82 * t;
     let r = Math.round(102 * k);
-    let g = Math.round(153 * k);
+    let g = Math.round(160 * k);
     let b = Math.round(255 * k);
     return `rgb(${r},${g},${b})`;
 }
 
-// Bright, clearly distinct color palette for meteor shower markers.
-// Deliberately excludes blue (data use a blue intensity scale) so markers never clash.
-const SHOWER_COLORS = ['#ff1a1a','#ff00ff','#ffff00','#00ffcc','#ff9900','#ff0066','#ccff00','#ff4d00','#7dff00','#ffd700'];
+// Bright, clearly distinct palette for meteor shower markers.
+// Excludes blue (data uses a blue intensity scale) so markers never clash.
+const SHOWER_COLORS = ['#ff0000','#00ff00','#ffff00','#ff00ff','#00ffff','#ff8800','#ff0088','#88ff00','#ff4400','#ff8888','#88ff88','#ffaa00'];
 
 function renderSpectrogram(specObject) {
     if(!specObject || !specObject.matrix) return;
@@ -505,11 +526,13 @@ function renderSpectrogram(specObject) {
 
     // Build matrix data points (skip no-data cells)
     const data = [];
+    const details = specObject.details || [];
     specObject.matrix.forEach((row, rIdx) => {
         const y = rIdx;  // row index 0..N as y coordinate
         row.forEach((val, cIdx) => {
             if(val !== null && val !== undefined) {
-                data.push({ x: cIdx, y: y, v: val });
+                const d = details[rIdx] ? details[rIdx][cIdx] : null;
+                data.push({ x: cIdx, y: y, v: val, det: d || null });
             }
         });
     });
@@ -558,11 +581,27 @@ function renderSpectrogram(specObject) {
                 annotation: { annotations: annotations },
                 tooltip: {
                     callbacks: {
+                        title: (ctx) => {
+                            const raw = ctx[0] ? ctx[0].raw : null;
+                            if(!raw) return null;
+                            const year = years[raw.y] !== undefined ? years[raw.y] : raw.y;
+                            return year + '  ·  λsol ' + raw.x + '°';
+                        },
                         label: (ctx) => {
                             const raw = ctx.raw;
-                            if(!raw || raw.v === undefined) return 'No data';
-                            const year = years[raw.y] !== undefined ? years[raw.y] : raw.y;
-                            return year + ', λsol ' + raw.x + '°: ' + raw.v.toFixed(1) + '%';
+                            if(!raw || raw.v === undefined) return ['No data'];
+                            const lines = ['Intensity: ' + raw.v.toFixed(1) + '%'];
+                            const det = raw.det;
+                            if(det) {
+                                lines.push('ID: #' + det.id + '  (' + det.date + ' ' + (det.time||'').slice(0,12) + ' UTC)');
+                                lines.push('Duration: ' + Math.round(det.lasting_ms) + ' ms');
+                                if(typeof det.freq_shift === 'number') lines.push('Doppler shift: ' + det.freq_shift + ' Hz');
+                                if(typeof det.snr === 'number') lines.push('Max SNR: ' + det.snr + ' dB');
+                                if(typeof det.speed === 'number') lines.push('LOS speed: ' + det.speed + ' km/s');
+                            } else {
+                                lines.push('No detection details');
+                            }
+                            return lines;
                         }
                     }
                 }
@@ -581,18 +620,21 @@ function renderSpectrogram(specObject) {
                 },
                 y: {
                     type: 'linear',
-                    min: -0.5,
-                    max: specObject.matrix.length - 0.5,
-                    reverse: true,  // row 0 (current year) at top
+                    min: 0,
+                    max: specObject.matrix.length - 1,
+                    reverse: true,  // year 0 (current year) at top
+                    offset: true,   // keeps tick labels centred in each year row
                     ticks: {
                         color: '#888',
                         stepSize: 1,
+                        autoSkip: false,
+                        maxRotation: 0,
                         callback: (v) => {
                             const i = Math.round(v);
                             return years[i] !== undefined ? years[i] : '';
                         }
                     },
-                    grid: { color: '#222' }
+                    grid: { display: false }
                 }
             }
         }
