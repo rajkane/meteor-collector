@@ -344,7 +344,12 @@ h1 { color:#00ff88; text-align:center; margin-bottom:5px; font-size:2em; }
 #last_hour_val { color:#00ff88; } #today_val { color:#ff8800; } #month_val { color:#0088ff; }
 #last_val { font-size:30px; color:#ff44ff; font-weight:bold; text-align:center; }
 
-.spec-card { background:#151a1f; padding:20px; border-radius:10px; border:1px solid #222; display:block; width:100%; box-sizing:border-box; align-items:stretch; }
+.spec-card { background:#151a1f; padding:20px; border-radius:10px; border:1px solid #222; display:block; width:100%; box-sizing:border-box; align-items:stretch; position:relative; }
+.spec-body { display:flex; gap:15px; width:100%; }
+#spectrogram { flex:1; min-width:0; }
+.shower-legend { display:flex; flex-direction:column; gap:6px; padding-top:5px; min-width:170px; font-size:12px; color:#e0e0e0; box-sizing:border-box; }
+.shower-legend .legend-row { display:flex; align-items:center; gap:7px; white-space:nowrap; }
+.shower-legend .legend-swatch { display:inline-block; width:12px; height:3px; flex:0 0 auto; }
 .chart-title { margin:0 0 10px 0; font-size:14px; text-transform:uppercase; letter-spacing:1px; text-align:center; }
 .spec-title { font-size:18px; margin-bottom:12px; }
 
@@ -379,20 +384,26 @@ canvas { width:100% !important; height:250px !important; }
 }  
 
 /* Tablets & monitors: lay everything in the viewport so no vertical scrolling is needed */
+/* Tablets & monitors: fill the whole viewport height (works in fullscreen/F11 too) */
 @media(min-width:992px){
-    body { height:100vh; overflow:hidden; margin:0; display:flex; flex-direction:column; }
+    html, body { height:100%; }
+    body { min-height:100vh; overflow:hidden; margin:0; display:flex; flex-direction:column; }
     h1 { font-size:1.5em; margin-bottom:2px; }
-    .station-info { margin-bottom:8px; }
-    .grid, .top-card, .grid-2, .spec-card { margin-bottom:8px; }
-    canvas { height:210px !important; }
-    #spectrogram { height:230px !important; }
+    .station-info { margin-bottom:6px; }
+    .grid, .top-card { margin-bottom:8px; }
+    #spectrogram { height:auto !important; width:100% !important; }
+    .grid-2 canvas { height:auto !important; }
+    canvas:not(#spectrogram) { height:auto !important; }
     .card { padding:12px 16px; }
     .card .big { font-size:44px; }
     .top-card { padding:12px 20px; }
     .top-grid { gap:10px; }
     .top-item span { font-size:18px; }
-    .spec-card { padding:14px 18px; }
-    .spec-title { font-size:16px; }
+    .grid-2 { flex:1 1 auto; min-height:0; align-items:stretch; }
+    .grid-2 .card { height:100%; }
+    .spec-card { padding:14px 18px; display:flex; flex-direction:column; flex:1; min-height:0; }
+    .spec-body { flex:1; min-height:0; }
+    .spec-title { font-size:15px; }
 }
 </style>
 </head>
@@ -433,7 +444,10 @@ canvas { width:100% !important; height:250px !important; }
 
 <div class="card spec-card">
     <h3 class="chart-title spec-title" style="color:#ff007f;">Yearly Meteor Shower Spectrogram</h3>
-    <canvas id="spectrogram"></canvas>
+    <div class="spec-body">
+        <canvas id="spectrogram"></canvas>
+        <div class="shower-legend" id="showers"></div>
+    </div>
     <div class="spec-legend"><span class="legend-key"></span>Grey = no data</div>
 </div>
 
@@ -503,8 +517,7 @@ function renderSpectrogram(specObject) {
         });
     });
 
-    // Build annotation lines for each meteor shower (vertical, all years),
-    // showing a tooltip with the shower name and its solar longitude on hover.
+    // Build annotation lines for each meteor shower (vertical, all years).
     const annotations = {};
     const showerMeta = specObject.showers || [];
     showerMeta.forEach((sh, idx) => {
@@ -516,9 +529,7 @@ function renderSpectrogram(specObject) {
             borderColor: color,
             borderWidth: 1,
             borderDash: [],
-            label: { display: false },
-            enter(ctx) { showShowerTooltip(ctx, sh.name, sh.lon); },
-            leave(ctx) { hideShowerTooltip(ctx); }
+            label: { display: false }
         };
     });
 
@@ -598,40 +609,28 @@ function renderSpectrogram(specObject) {
     } else {
         charts.spec = new Chart(canvas, chartConfig);
     }
+
+    // Populate the shower legend on the right (one row per shower, top to bottom)
+    const legendEl = document.getElementById('showers');
+    if(legendEl) {
+        legendEl.innerHTML = '';
+        showerMeta.forEach((sh, idx) => {
+            const color = SHOWER_COLORS[idx % SHOWER_COLORS.length];
+            const row = document.createElement('div');
+            row.className = 'legend-row';
+            const swatch = document.createElement('span');
+            swatch.className = 'legend-swatch';
+            swatch.style.background = color;
+            const txt = document.createElement('span');
+            txt.innerText = sh.name + ' (' + sh.lon + '°)';
+            row.appendChild(swatch);
+            row.appendChild(txt);
+            legendEl.appendChild(row);
+        });
+    }
 }
 
 // Show a small tooltip at the shower line with its name and solar longitude.
-function showShowerTooltip(ctx, name, lon) {
-    const chart = ctx.chart;
-    if(!chart || !chart.tooltip) return;
-    const tooltip = chart.tooltip;
-    tooltip.setActiveElements([], {x: 0, y: 0});
-    tooltip.setModel({
-        opacity: 1,
-        caretX: ctx.element ? ctx.element.x : (chart.chartArea.left + chart.chartArea.width / 2),
-        caretY: chart.chartArea.top + chart.chartArea.height / 2,
-        title: [],
-        beforeBody: [],
-        body: [{lines: [name + ' — λsol ' + lon + '°']}],
-        afterBody: [],
-        footer: [],
-        labelColors: [],
-        labelTextColors: [],
-        dataPoints: []
-    });
-    tooltip.update();
-    chart.draw();
-}
-
-function hideShowerTooltip(ctx) {
-    const chart = ctx.chart;
-    if(!chart || !chart.tooltip) return;
-    chart.tooltip.setActiveElements([], {x: 0, y: 0});
-    chart.tooltip.setModel({ opacity: 0 });
-    chart.tooltip.update();
-    chart.draw();
-}
-
 function update(){
     fetch('/api/data').then(r=>r.json()).then(d=>{
         if(!d) return;
