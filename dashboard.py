@@ -489,17 +489,17 @@ canvas { width:100% !important; height:250px !important; }
 
 <div class="grid-2">
     <div class="card">
-        <h3 class="chart-title" style="color:#00ff88;">Today (Hourly)</h3>
+        <h3 class="chart-title" id="c24title" style="color:#00ff88;">Today (Hourly)</h3>
         <canvas id="c24"></canvas>
     </div>
     <div class="card">
-        <h3 class="chart-title" style="color:#ff8800;">Month (Daily)</h3>
+        <h3 class="chart-title" id="cmtitle" style="color:#ff8800;">Month (Daily)</h3>
         <canvas id="cm"></canvas>
     </div>
 </div>
 
 <div class="card spec-card">
-    <h3 class="chart-title spec-title" style="color:#ff007f;">Yearly Meteor Shower Spectrogram</h3>
+    <h3 class="chart-title spec-title" style="color:#3c82dc;">Yearly Meteor Shower Spectrogram</h3>
     <div class="spec-body">
         <canvas id="spectrogram"></canvas>
         <div class="shower-legend" id="showers"></div>
@@ -781,6 +781,14 @@ function closeBinModal(){
 function update(){
     fetch('/api/data').then(r=>r.json()).then(d=>{
         if(!d) return;
+
+        // Chart title date info (UTC): daily graph = day number, monthly graph = month name.
+        const shortMonths = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+        const fullMonths = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+        const now = new Date();
+        const monIdx = now.getUTCMonth();
+        document.getElementById('c24title').innerText = shortMonths[monIdx] + ' ' + now.getUTCDate() + ' · Hourly';
+        document.getElementById('cmtitle').innerText = fullMonths[monIdx] + ' · Daily';
 
         document.getElementById('last_hour_val').innerText = d.stats.last_hour;
         document.getElementById('today_val').innerText = d.stats.today;
