@@ -2,7 +2,7 @@ import sqlite3
 import os
 import datetime
 import calendar
-import shutil
+
 import math
 import logging
 from logging import StreamHandler
@@ -17,7 +17,6 @@ app = Flask(__name__)
 # Database paths within the project directory
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "hlohovec.sqlite3")
-DB_TEMP = os.path.join(BASE_DIR, "hlohovec_web.tmp")
 
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -242,18 +241,26 @@ def calculate_fft_and_spectrogram(rows_fall):
 
 
 def update_dashboard_state():
-    """Run at 00, 15, 30, 45 minutes and load only new records from the database."""
+    """Run at 00, 15, 30, 45 minutes and load only new records from the database.
+
+    Incremental & robust: we always select *all* rows with id greater than the
+    last processed id, so the number of newly loaded records is determined by
+    the database itself (1 or thousands) - no arbitrary count is assumed.
+    """
     global memory_rows, last_processed_id
 
     logger.info("[CRON] Checking and loading the latest records from the database...")
+
+    # On first start (fresh process) last_processed_id=0, so we load the full
+    # history into memory_rows to feed the spectrogram and TOP-meteor stats.
+    # After that, last_processed_id advances in memory only and every 15-min
+    # cycle loads just the rows added since the last run.
 
     if not os.path.exists(DB_PATH):
         logger.warning("Database %s does not exist!", DB_PATH)
         return
 
     try:
-
-
         # Connect directly to the live database. We only read new rows
         # (id > last_processed_id), so there is no need to copy the whole file.
         # SQLite handles concurrent reads safely while the collector writes.
@@ -261,6 +268,8 @@ def update_dashboard_state():
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
 
+        # The WHERE clause does not assume a record count - it fetches every row
+        # created after the bookmark, whatever the volume may be.
         cur.execute(
             "SELECT * FROM automatic_data WHERE id > ? AND event_status='Fall' AND lasting_ms < ? ORDER BY id ASC",
             (last_processed_id, MAX_CAPTURE_MS)
@@ -270,8 +279,10 @@ def update_dashboard_state():
         if new_rows:
             filtered_new = [r for r in new_rows if int(r["id"]) not in BLOCKED_TOP_IDS and is_probable_meteor_row(r)]
             memory_rows.extend(filtered_new)
-            last_processed_id = max(int(r["id"]) for r in new_rows)
-            logger.info(f"[CRON] Added {len(filtered_new)} new records. Total in memory: {len(memory_rows)}")
+            new_last = max(int(r["id"]) for r in new_rows)
+            if new_last > last_processed_id:
+                last_processed_id = new_last
+            logger.info(f"[CRON] Fetched {len(new_rows)} new row(s), added {len(filtered_new)}, total in memory: {len(memory_rows)}")
         else:
             logger.info("[CRON] No new records in the database.")
 
