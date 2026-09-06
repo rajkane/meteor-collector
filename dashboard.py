@@ -119,6 +119,141 @@ def is_probable_meteor_row(row):
     return True
 
 
+def init_top_meteor_records(cur):
+    """Create persistent storage for the sequence of all-time record meteors."""
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS top_meteor_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_event_id INTEGER NOT NULL UNIQUE,
+            utc_date TEXT NOT NULL,
+            utc_time TEXT NOT NULL,
+            lasting_ms INTEGER NOT NULL,
+            max_snr REAL,
+            event_score REAL,
+            size_mm REAL NOT NULL,
+            weight_mg REAL NOT NULL,
+            q_el_per_m REAL NOT NULL,
+            recorded_at TEXT NOT NULL
+        )
+    """)
+
+
+def calculate_top_meteor_values(row):
+    """Calculate score and physical estimates for one filtered meteor row."""
+    lasting_ms = int(_row_value(row, "lasting_ms", 0))
+    dur_s = lasting_ms / 1000.0
+    max_snr = _row_value(row, "max_snr", None)
+
+    # Historical rows do not always contain SNR. When available, rank by
+    # duration-weighted linear SNR; otherwise retain the duration-based legacy score.
+    if max_snr is not None and float(max_snr) > 0 and dur_s > 0:
+        event_score = dur_s * (10 ** (float(max_snr) / 10.0))
+    else:
+        event_score = dur_s
+
+    wavelength_m = SPEED_OF_LIGHT_M_S / GRAVES_FREQUENCY_HZ
+    q_el_per_m = (
+        (4 * math.pi ** 2 * TRAIL_DIFFUSION_COEFFICIENT_M2_S * dur_s)
+        / (wavelength_m ** 2 * ELECTRON_CLASSICAL_RADIUS_M)
+        if dur_s > 0 else 0.0
+    )
+    weight_mg = dur_s * 15
+    size_mm = (dur_s ** (1 / 3)) * 2.5 if dur_s > 0 else 0.0
+
+    return {
+        "lasting_ms": lasting_ms,
+        "max_snr": float(max_snr) if max_snr is not None else None,
+        "event_score": event_score,
+        "size_mm": size_mm,
+        "weight_mg": weight_mg,
+        "q_el_per_m": q_el_per_m,
+    }
+
+
+def insert_top_meteor_record(cur, row, values):
+    """Insert a new all-time record into persistent storage."""
+    recorded_at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    cur.execute("""
+        INSERT INTO top_meteor_records (
+            source_event_id, utc_date, utc_time, lasting_ms, max_snr,
+            event_score, size_mm, weight_mg, q_el_per_m, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        int(row["id"]), row["utc_date"], row["utc_time"], values["lasting_ms"],
+        values["max_snr"], values["event_score"], values["size_mm"],
+        values["weight_mg"], values["q_el_per_m"], recorded_at
+    ))
+
+
+def rebuild_top_meteor_records(cur):
+    """Build the full record sequence from all historical detections once."""
+    cur.execute("SELECT COUNT(*) FROM top_meteor_records")
+    if cur.fetchone()[0] > 0:
+        return
+
+    cur.execute("""
+        SELECT * FROM automatic_data
+        WHERE event_status='Fall' AND lasting_ms < ?
+        ORDER BY id ASC
+    """, (MAX_CAPTURE_MS,))
+    rows = cur.fetchall()
+
+    best_score = None
+    inserted = 0
+    for row in rows:
+        if int(row["id"]) in BLOCKED_TOP_IDS or not is_probable_meteor_row(row):
+            continue
+        values = calculate_top_meteor_values(row)
+        if best_score is None or values["event_score"] > best_score:
+            insert_top_meteor_record(cur, row, values)
+            best_score = values["event_score"]
+            inserted += 1
+
+    logger.info("[TOP] Rebuilt %d historical top meteor record(s).", inserted)
+
+
+def update_top_meteor_records(cur, rows):
+    """Append a record only when a new event beats the current all-time score."""
+    candidates = []
+    for row in rows:
+        if int(row["id"]) in BLOCKED_TOP_IDS or not is_probable_meteor_row(row):
+            continue
+        values = calculate_top_meteor_values(row)
+        candidates.append((values["event_score"], row, values))
+
+    if not candidates:
+        return
+
+    cur.execute("SELECT event_score FROM top_meteor_records ORDER BY id DESC LIMIT 1")
+    current = cur.fetchone()
+    best_score = float(current[0]) if current and current[0] is not None else None
+
+    for score, row, values in sorted(candidates, key=lambda item: int(item[1]["id"])):
+        if best_score is None or score > best_score:
+            insert_top_meteor_record(cur, row, values)
+            best_score = score
+            logger.info("[TOP] New all-time meteor record: ID %s (score %.6g).", row["id"], score)
+
+
+def get_current_top_meteor(cur):
+    """Return the latest stored all-time record formatted for the Web API."""
+    cur.execute("""
+        SELECT source_event_id, utc_date, utc_time, lasting_ms, size_mm, weight_mg, q_el_per_m
+        FROM top_meteor_records
+        ORDER BY id DESC
+        LIMIT 1
+    """)
+    row = cur.fetchone()
+    if not row:
+        return {}
+
+    return {
+        "id": row["source_event_id"], "duration": row["lasting_ms"],
+        "size": round(row["size_mm"], 2), "weight": round(row["weight_mg"], 2),
+        "q": f"{row['q_el_per_m']:.2e}", "date": row["utc_date"], "time": row["utc_time"]
+    }
+
+
 def _extract_dates(rows):
     """Parse all event dates from rows into a list of datetime objects."""
     dates = []
@@ -272,6 +407,10 @@ def update_dashboard_state():
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
 
+        init_top_meteor_records(cur)
+        rebuild_top_meteor_records(cur)
+        conn.commit()
+
         # The WHERE clause does not assume a record count - it fetches every row
         # created after the bookmark, whatever the volume may be.
         cur.execute(
@@ -283,6 +422,8 @@ def update_dashboard_state():
         if new_rows:
             filtered_new = [r for r in new_rows if int(r["id"]) not in BLOCKED_TOP_IDS and is_probable_meteor_row(r)]
             memory_rows.extend(filtered_new)
+            update_top_meteor_records(cur, filtered_new)
+            conn.commit()
             new_last = max(int(r["id"]) for r in new_rows)
             if new_last > last_processed_id:
                 last_processed_id = new_last
@@ -290,6 +431,7 @@ def update_dashboard_state():
         else:
             logger.info("[CRON] No new records in the database.")
 
+        top_data = get_current_top_meteor(cur)
         conn.close()
 
         if not memory_rows:
@@ -302,26 +444,6 @@ def update_dashboard_state():
         now = datetime.datetime.now(datetime.timezone.utc)
         today = now.strftime("%Y-%m-%d")
         month = now.strftime("%Y-%m")
-
-        top_row = max(rows_fall, key=lambda r: r["lasting_ms"]) if rows_fall else None
-        top_data = {}
-        if top_row:
-            dur_s = top_row["lasting_ms"] / 1000.0
-            wavelength_m = SPEED_OF_LIGHT_M_S / GRAVES_FREQUENCY_HZ
-            q_val = (
-                (4 * math.pi ** 2 * TRAIL_DIFFUSION_COEFFICIENT_M2_S * dur_s)
-                / (wavelength_m ** 2 * ELECTRON_CLASSICAL_RADIUS_M)
-                if dur_s > 0 else 0
-            )
-            # Estimated mass [mg] and diameter [mm] based on empirical millisecond relations
-            weight_mg = dur_s * 15
-            size_mm = (dur_s ** (1 / 3)) * 2.5 if dur_s > 0 else 0
-
-            top_data = {
-                "id": top_row["id"], "duration": top_row["lasting_ms"],
-                "size": round(size_mm, 2), "weight": round(weight_mg, 2),
-                "q": f"{q_val:.2e}", "date": top_row["utc_date"], "time": top_row["utc_time"]
-            }
 
         today_count = sum(1 for r in rows_fall if r["utc_date"] == today)
         current_hour = now.strftime("%H")
