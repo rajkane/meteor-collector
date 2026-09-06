@@ -60,6 +60,10 @@ NON_METEOR_LOW_PEAK_RATIO = 0.20
 # Spectrogram configuration
 SPECTROGRAM_YEARS = 5  # Number of years shown on the vertical axis
 SOLAR_LONGITUDE_BINS = 360  # Lambda_sol range 0-360 degrees on the horizontal axis
+GRAVES_FREQUENCY_HZ = 143_050_000
+SPEED_OF_LIGHT_M_S = 299_792_458
+ELECTRON_CLASSICAL_RADIUS_M = 2.817_940_3262e-15
+TRAIL_DIFFUSION_COEFFICIENT_M2_S = 2.0
 
 # Spectrogram bin details: _bin_details[row_idx][col_idx] = {"count":N, "meteors":[{...}, ...]}.
 # Filled by calculate_fft_and_spectrogram and served on-demand by /api/bin.
@@ -303,8 +307,12 @@ def update_dashboard_state():
         top_data = {}
         if top_row:
             dur_s = top_row["lasting_ms"] / 1000.0
-            # Electron line density q [el/m] estimated from ionization model
-            q_val = (dur_s / (7e-14)) if dur_s > 0 else 0
+            wavelength_m = SPEED_OF_LIGHT_M_S / GRAVES_FREQUENCY_HZ
+            q_val = (
+                (4 * math.pi ** 2 * TRAIL_DIFFUSION_COEFFICIENT_M2_S * dur_s)
+                / (wavelength_m ** 2 * ELECTRON_CLASSICAL_RADIUS_M)
+                if dur_s > 0 else 0
+            )
             # Estimated mass [mg] and diameter [mm] based on empirical millisecond relations
             weight_mg = dur_s * 15
             size_mm = (dur_s ** (1 / 3)) * 2.5 if dur_s > 0 else 0
