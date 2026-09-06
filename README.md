@@ -14,6 +14,7 @@ The system consists of two main components:
 - **Real-time meteor echo detection** via DSP analysis (SNR, Doppler shift, spectral peak count)
 - **Event persistence** into a SQLite database (duration, SNR, Doppler shift, scan/peak counts)
 - **Web dashboard** with an overview of statistics over the last hour / day / month / year
+- **Persistent all-time meteor records** with measured duration and SNR plus estimated size, mass, and electron line density
 - **Lomb-Scargle periodicity analysis** to reveal long-term meteor activity cycles
 - **Yearly spectrogram** (waterfall heatmap) of meteor activity intensity by day
 - **Automated data refresh** in the dashboard at 15-minute intervals (APScheduler)
@@ -88,6 +89,17 @@ GET /api/data
 
 Returns all dashboard data (statistics, charts, top meteor, FFT data, spectrogram) in JSON format.
 
+The top-meteor panel displays a persistent all-time record. Its `SNR` is the measured
+maximum event SNR in dB; size, weight, and electron line density are derived estimates.
+Records with available SNR use the event score:
+
+```
+event_score = duration_seconds * 10 ** (max_snr / 10)
+```
+
+Historical records without SNR retain duration as their fallback score. Every event
+that exceeds the current score is saved to the record history.
+
 ---
 
 ## 📊 Database schema
@@ -105,6 +117,22 @@ Table `automatic_data`:
 | `lasting_scans` | INTEGER | Number of FFT scans during the event |
 | `freq_shift` | INTEGER | Dominant Doppler shift [Hz] |
 | `max_snr` | REAL | Maximum SNR during the event [dB] |
+
+Table `top_meteor_records` is created and maintained by `dashboard.py`:
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | INTEGER | Primary key (auto-increment) |
+| `source_event_id` | INTEGER | Unique source ID from `automatic_data` |
+| `utc_date` | TEXT | Detection date [UTC] |
+| `utc_time` | TEXT | Detection time [UTC] |
+| `lasting_ms` | INTEGER | Echo duration [ms] |
+| `max_snr` | REAL | Measured maximum SNR [dB], if available |
+| `event_score` | REAL | Score used to identify all-time records |
+| `size_mm` | REAL | Estimated meteoroid diameter [mm] |
+| `weight_mg` | REAL | Estimated meteoroid mass [mg] |
+| `q_el_per_m` | REAL | Estimated electron line density [el/m] |
+| `recorded_at` | TEXT | UTC time when the record was stored |
 
 ---
 

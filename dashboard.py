@@ -238,7 +238,7 @@ def update_top_meteor_records(cur, rows):
 def get_current_top_meteor(cur):
     """Return the latest stored all-time record formatted for the Web API."""
     cur.execute("""
-        SELECT source_event_id, utc_date, utc_time, lasting_ms, size_mm, weight_mg, q_el_per_m
+        SELECT source_event_id, utc_date, utc_time, lasting_ms, max_snr, size_mm, weight_mg, q_el_per_m
         FROM top_meteor_records
         ORDER BY id DESC
         LIMIT 1
@@ -249,6 +249,7 @@ def get_current_top_meteor(cur):
 
     return {
         "id": row["source_event_id"], "duration": row["lasting_ms"],
+        "snr": round(row["max_snr"], 2) if row["max_snr"] is not None else None,
         "size": round(row["size_mm"], 2), "weight": round(row["weight_mg"], 2),
         "q": f"{row['q_el_per_m']:.2e}", "date": row["utc_date"], "time": row["utc_time"]
     }
@@ -624,6 +625,7 @@ canvas { width:100% !important; height:250px !important; }
     <div class="top-grid">
         <div class="top-item"><label>ID</label><span id="top_id">-</span></div>
         <div class="top-item"><label>Duration</label><span id="top_dur">-</span><span class="unit">ms</span></div>
+        <div class="top-item"><label>SNR</label><span id="top_snr">-</span><span class="unit">dB</span></div>
         <div class="top-item"><label>Size</label><span id="top_size">~ -</span><span class="unit">mm</span></div>
         <div class="top-item"><label>Weight</label><span id="top_weight">~ -</span><span class="unit">mg</span></div>
         <div class="top-item"><label>q (Density)</label><span id="top_q">-</span><span class="unit">el/m</span></div>
@@ -952,6 +954,7 @@ function update(){
         if(top.id){
             document.getElementById('top_id').innerText = top.id;
             document.getElementById('top_dur').innerText = top.duration;
+            document.getElementById('top_snr').innerText = top.snr ?? "-";
             document.getElementById('top_size').innerText = "~ " + top.size;
             document.getElementById('top_weight').innerText = "~ " + top.weight;
             document.getElementById('top_q').innerText = "~ " + top.q;
