@@ -43,7 +43,8 @@ def init_db():
             peaks_count INTEGER,
             lasting_scans INTEGER,
             freq_shift INTEGER,
-            max_snr REAL
+            max_snr REAL,
+            radial_wind_ms REAL
         )
     """)
 
@@ -54,7 +55,8 @@ def init_db():
     required_columns = {
         "lasting_scans": "INTEGER",
         "freq_shift": "INTEGER",
-        "max_snr": "REAL"
+        "max_snr": "REAL",
+        "radial_wind_ms": "REAL",
     }
 
     for col_name, col_type in required_columns.items():
@@ -86,7 +88,7 @@ def main():
         "rtl_power",
         "-f", SWEEP_RANGE,
         "-g", TUNER_GAIN,
-        "-i", "1"
+        "-i", "0.2"
     ]
 
     print("=" * 70, flush=True)
@@ -194,11 +196,12 @@ def main():
             else:
                 if in_event:
                     # Echo complete -> Calculate event parameters
-                    duration_ms = int((now_utc - event_start_time).total_seconds() * 1000)
+                    duration_ms = int(scans_count * 200)
+
+                    radial_wind_ms = round((dominant_freq_shift * 299792458.0 / (2.0 * TARGET_FREQ_HZ)), 2)
 
                     if duration_ms >= MIN_DURATION_MS:
                         date_str = event_start_time.strftime("%Y-%m-%d")
-                        # Store time with millisecond precision (truncated to 3 digits)
                         time_str = event_start_time.strftime("%H:%M:%S.%f")[:-3]
 
                         # Write measured event parameters to SQLite
@@ -207,10 +210,10 @@ def main():
                         cur.execute("PRAGMA busy_timeout = 5000")
                         cur.execute("""
                             INSERT INTO automatic_data 
-                            (utc_date, utc_time, event_status, lasting_ms, peaks_count, lasting_scans, freq_shift, max_snr)
-                            VALUES (?, ?, 'Fall', ?, ?, ?, ?, ?)
+                            (utc_date, utc_time, event_status, lasting_ms, peaks_count, lasting_scans, freq_shift, max_snr, radial_wind_ms)
+                            VALUES (?, ?, 'Fall', ?, ?, ?, ?, ?, ?)
                         """, (date_str, time_str, duration_ms, total_peaks_detected, scans_count, dominant_freq_shift,
-                              round(max_snr_in_event, 2)))
+                              round(max_snr_in_event, 2), radial_wind_ms))
                         conn.commit()
                         conn.close()
 
@@ -218,8 +221,8 @@ def main():
                         print(f" [DB STORED] {date_str} {time_str} UTC")
                         print(f"  ├─ Duration   : {duration_ms} ms ({scans_count} scans)")
                         print(f"  ├─ Peak SNR   : {max_snr_in_event:.2f} dB")
-                        print(
-                            f"  ├─ Doppler    : {dominant_freq_shift:+d} Hz (Echo Freq: {(TARGET_FREQ_HZ + dominant_freq_shift) / 1e6:.6f} MHz)")
+                        print(f"  ├─ Doppler    : {dominant_freq_shift:+d} Hz (Echo Freq: {(TARGET_FREQ_HZ + dominant_freq_shift) / 1e6:.6f} MHz)")
+                        print(f"  ├─ Wind Speed : {radial_wind_ms} m/s")
                         print(f"  └─ Peak Count : {total_peaks_detected}")
                         print("=" * 70 + "\n", flush=True)
 
@@ -227,6 +230,8 @@ def main():
                     scans_count = 0
                     total_peaks_detected = 0
                     max_snr_in_event = -999.0
+                    dominant_freq_shift = 0
+                    radial_wind_ms = 0.0
 
                 # ZAKOMENTOVANÉ PRE BEH V SYSTEMD: Quiescent background stream display
                 # print(

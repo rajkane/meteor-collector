@@ -67,7 +67,7 @@ GRAVES_FREQUENCY_HZ = 143_050_000
 SPEED_OF_LIGHT_M_S = 299_792_458
 ELECTRON_CLASSICAL_RADIUS_M = 2.817_940_3262e-15
 TRAIL_DIFFUSION_COEFFICIENT_M2_S = 2.0
-TOP_RECORD_MODEL_VERSION = "2"
+TOP_RECORD_MODEL_VERSION = "4"
 
 # Spectrogram bin details: _bin_details[row_idx][col_idx] = {"count":N, "meteors":[{...}, ...]}.
 # Filled by calculate_fft_and_spectrogram and served on-demand by /api/bin.
@@ -110,7 +110,16 @@ def is_probable_meteor_row(row):
     peaks_count = int(_row_value(row, "peaks_count", 0))
     lasting_scans = int(_row_value(row, "lasting_scans", 0))
     freq_shift = abs(int(_row_value(row, "freq_shift", 0)))
+    radial_wind = _row_value(row, "radial_wind_ms", None)
+    if radial_wind is not None:
+        radial_wind = abs(float(radial_wind))
     peak_ratio = (peaks_count / lasting_scans) if lasting_scans > 0 else 0.0
+
+    # Keep the existing 800 Hz rejection limit, but apply it through the
+    # stored radial_wind_ms value when available. This is the same Doppler
+    # quantity converted to m/s by collector.py; freq_shift remains the
+    # fallback for legacy rows without radial_wind_ms.
+    max_radial_wind_ms = (NON_METEOR_DRIFT_HZ * SPEED_OF_LIGHT_M_S) / (2.0 * GRAVES_FREQUENCY_HZ)
 
     if lasting_ms >= MAX_CAPTURE_MS:
         return False
@@ -118,8 +127,12 @@ def is_probable_meteor_row(row):
         return False
     if lasting_ms >= 10_000 and peaks_count <= NON_METEOR_MIN_PEAKS_LONG:
         return False
-    if lasting_ms >= 10_000 and freq_shift >= NON_METEOR_DRIFT_HZ:
-        return False
+    if lasting_ms >= 10_000:
+        if radial_wind is not None:
+            if radial_wind >= max_radial_wind_ms:
+                return False
+        elif freq_shift >= NON_METEOR_DRIFT_HZ:
+            return False
     if lasting_ms >= 15_000 and peak_ratio < NON_METEOR_LOW_PEAK_RATIO:
         return False
 
@@ -140,6 +153,8 @@ def init_top_meteor_records(cur):
             size_mm REAL NOT NULL,
             weight_mg REAL NOT NULL,
             q_el_per_m REAL NOT NULL,
+            radial_wind_ms REAL,
+            peaks_count INTEGER,
             recorded_at TEXT NOT NULL
         )
     """)
@@ -155,9 +170,21 @@ def init_top_meteor_records(cur):
             size_mm REAL NOT NULL,
             weight_mg REAL NOT NULL,
             q_el_per_m REAL NOT NULL,
+            radial_wind_ms REAL,
+            peaks_count INTEGER,
             recorded_at TEXT NOT NULL
         )
     """)
+
+    # Migrate existing derived tables created before radial_wind_ms existed.
+    for table_name in ("top_meteor_records", "strongest_echo_records"):
+        cur.execute(f"PRAGMA table_info({table_name})")
+        columns = {row[1] for row in cur.fetchall()}
+        if "radial_wind_ms" not in columns:
+            cur.execute(f"ALTER TABLE {table_name} ADD COLUMN radial_wind_ms REAL")
+        if "peaks_count" not in columns:
+            cur.execute(f"ALTER TABLE {table_name} ADD COLUMN peaks_count INTEGER")
+
     cur.execute("""
         CREATE TABLE IF NOT EXISTS dashboard_metadata (
             key TEXT PRIMARY KEY,
@@ -241,12 +268,15 @@ def insert_meteor_record(cur, table_name, row, values):
     cur.execute(f"""
         INSERT OR IGNORE INTO {table_name} (
             source_event_id, utc_date, utc_time, lasting_ms, max_snr,
-            event_score, size_mm, weight_mg, q_el_per_m, recorded_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            event_score, size_mm, weight_mg, q_el_per_m, radial_wind_ms, peaks_count, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         int(row["id"]), row["utc_date"], row["utc_time"], values["lasting_ms"],
         values["max_snr"], values["event_score"], values["size_mm"],
-        values["weight_mg"], values["q_el_per_m"], recorded_at
+        values["weight_mg"], values["q_el_per_m"],
+        _row_value(row, "radial_wind_ms", None),
+        int(_row_value(row, "peaks_count", 0)),
+        recorded_at
     ))
 
 
@@ -332,7 +362,7 @@ def update_top_meteor_records(cur, rows):
 def get_current_top_meteor(cur, table_name):
     """Return the latest persistent record from one category for the Web API."""
     cur.execute(f"""
-        SELECT source_event_id, utc_date, utc_time, lasting_ms, max_snr, size_mm, weight_mg, q_el_per_m
+        SELECT source_event_id, utc_date, utc_time, lasting_ms, max_snr, size_mm, weight_mg, q_el_per_m, radial_wind_ms, peaks_count
         FROM {table_name}
         ORDER BY id DESC
         LIMIT 1
@@ -345,7 +375,10 @@ def get_current_top_meteor(cur, table_name):
         "id": row["source_event_id"], "duration": row["lasting_ms"],
         "snr": round(row["max_snr"], 2) if row["max_snr"] is not None else None,
         "size": round(row["size_mm"], 2), "weight": round(row["weight_mg"], 2),
-        "q": f"{row['q_el_per_m']:.2e}", "date": row["utc_date"], "time": row["utc_time"]
+        "q": f"{row['q_el_per_m']:.2e}",
+        "radial_wind_ms": round(float(row["radial_wind_ms"]), 2) if row["radial_wind_ms"] is not None else None,
+        "peaks": int(row["peaks_count"]) if row["peaks_count"] is not None else 0,
+        "date": row["utc_date"], "time": row["utc_time"]
     }
 
 
@@ -437,6 +470,7 @@ def calculate_fft_and_spectrogram(rows_fall):
                 "lasting_ms": float(row["lasting_ms"]),
                 "peaks_count": row["peaks_count"],
                 "freq_shift": row["freq_shift"],
+                "radial_wind_ms": row["radial_wind_ms"],
                 "snr": row["max_snr"]
             })
 
@@ -665,7 +699,7 @@ h1 { color:#00ff88; text-align:center; margin-bottom:5px; font-size:2em; }
 .spec-title { font-size:18px; margin-bottom:12px; }
 
 .top-records { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:15px; margin-bottom:20px; }
-.top-card { background: linear-gradient(145deg, #1a2026, #151a1f); border: 2px solid #00ff88; padding: 20px; border-radius: 10px; position: relative; }
+.top-card { background: linear-gradient(145deg, #1a2026, #151a1f); border: 1px solid #222; padding: 20px; border-radius: 10px; position: relative; }
 .top-card h2 { color: #00ff88; margin-top: 0; text-transform: uppercase; letter-spacing: 2px; text-align: center; }
 .top-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; text-align: center; }
 .top-item label { display: block; color: #888; font-size: 14px; margin-bottom: 5px; }
@@ -754,6 +788,8 @@ canvas { width:100% !important; height:250px !important; }
         <div class="top-item"><label>Size</label><span id="longest_size">~ -</span><span class="unit">mm</span></div>
         <div class="top-item"><label>Weight</label><span id="longest_weight">~ -</span><span class="unit">mg</span></div>
         <div class="top-item"><label>q (Density)</label><span id="longest_q">~ -</span><span class="unit">el/m</span></div>
+        <div class="top-item"><label>Radial Wind</label><span id="longest_radial_wind">~ -</span><span class="unit">m/s</span></div>
+         <div class="top-item"><label>Peaks</label><span id="longest_peaks">-</span></div>
     </div>
     <div style="text-align:center; margin-top:15px; font-size:12px; color:#555;" id="longest_date_info"></div>
 </div>
@@ -766,6 +802,8 @@ canvas { width:100% !important; height:250px !important; }
         <div class="top-item"><label>Size</label><span id="strongest_size">~ -</span><span class="unit">mm</span></div>
         <div class="top-item"><label>Weight</label><span id="strongest_weight">~ -</span><span class="unit">mg</span></div>
         <div class="top-item"><label>q (Density)</label><span id="strongest_q">~ -</span><span class="unit">el/m</span></div>
+        <div class="top-item"><label>Radial Wind</label><span id="strongest_radial_wind">~ -</span><span class="unit">m/s</span></div>
+         <div class="top-item"><label>Peaks</label><span id="strongest_peaks">-</span></div>
     </div>
     <div style="text-align:center; margin-top:15px; font-size:12px; color:#555;" id="strongest_date_info"></div>
 </div>
@@ -803,7 +841,7 @@ canvas { width:100% !important; height:250px !important; }
                 <thead>
                     <tr>
                         <th>ID</th><th>Date (UTC)</th><th>Time</th><th>Dur. (ms)</th>
-                        <th>Dopp. (Hz)</th><th>SNR (dB)</th><th>Peaks</th>
+                        <th>Dopp. (Hz)</th><th>Radial Wind (m/s)</th><th>SNR (dB)</th><th>Peaks</th>
                     </tr>
                 </thead>
                 <tbody></tbody>
@@ -1052,6 +1090,9 @@ function openBinModal(rowIdx, colIdx, year){
                     m.time || '-',
                     m.lasting_ms !== undefined ? Math.round(m.lasting_ms) : '-',
                     m.freq_shift !== undefined ? m.freq_shift : '-',
+                    m.radial_wind_ms !== undefined && m.radial_wind_ms !== null
+                        ? Number(m.radial_wind_ms).toFixed(2)
+                        : '-',
                     m.snr !== undefined ? m.snr : '-',
                     m.peaks_count !== undefined ? m.peaks_count : '-'
                 ];
@@ -1096,6 +1137,12 @@ function update(){
             document.getElementById(prefix + '_size').innerText = "~ " + top.size;
             document.getElementById(prefix + '_weight').innerText = "~ " + top.weight;
             document.getElementById(prefix + '_q').innerText = "~ " + top.q;
+            document.getElementById(prefix + '_radial_wind').innerText =
+                top.radial_wind_ms !== null && top.radial_wind_ms !== undefined
+                    ? "~ " + Number(top.radial_wind_ms).toFixed(2)
+                    : "~ -";
+            document.getElementById(prefix + '_peaks').innerText =
+                top.peaks !== null && top.peaks !== undefined ? top.peaks : "-";
             document.getElementById(prefix + '_date_info').innerText = top.date ? ("Detected on " + top.date + " at " + top.time + " UTC") : "";
         }
         updateTopMeteor('longest', d.top_meteors.longest);
