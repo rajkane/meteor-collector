@@ -1,6 +1,7 @@
 import sqlite3
 import tempfile
 import unittest
+import datetime
 from pathlib import Path
 
 import dashboard
@@ -14,6 +15,20 @@ class DashboardTests(unittest.TestCase):
     def test_meteor_filter_rejects_long_low_peak_artifact(self):
         row = {"lasting_ms": 15000, "peaks_count": 2, "lasting_scans": 20, "freq_shift": 50}
         self.assertFalse(dashboard.is_probable_meteor_row(row))
+
+    def test_solar_longitude_fallback_matches_astropy_model(self):
+        dates = [
+            datetime.datetime(2026, 1, 1, 12),
+            datetime.datetime(2026, 3, 20, 12),
+            datetime.datetime(2026, 6, 21, 12),
+            datetime.datetime(2026, 9, 22, 12),
+            datetime.datetime(2026, 12, 21, 12),
+        ]
+        for date in dates:
+            astropy_model = dashboard._solar_longitude(date)
+            fallback_model = dashboard._approximate_solar_longitude(date)
+            angular_difference = abs((astropy_model - fallback_model + 180) % 360 - 180)
+            self.assertLess(angular_difference, 0.1)
 
     def test_record_histories_use_independent_rankings(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

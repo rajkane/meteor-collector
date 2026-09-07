@@ -90,6 +90,10 @@ python dashboard.py --rebuild-top-records
 The collector enables SQLite WAL mode and both applications use a busy timeout, so
 the dashboard can read while new detections are being written.
 
+Solar longitude is calculated from the installed Astropy time conversion. If that
+conversion fails, the dashboard logs a warning and uses a tested approximation that
+matches the primary model to within `0.1°` for representative dates.
+
 ---
 
 ## 🔗 Web API

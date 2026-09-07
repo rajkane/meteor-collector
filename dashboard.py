@@ -11,6 +11,7 @@ from collections import defaultdict
 from flask import Flask, render_template_string, jsonify
 import numpy as np
 from astropy.time import Time
+from astropy.coordinates import GeocentricTrueEcliptic, get_sun
 from apscheduler.schedulers.background import BackgroundScheduler
 
 app = Flask(__name__)
@@ -359,32 +360,38 @@ def _extract_dates(rows):
     return dates
 
 
+def _approximate_solar_longitude(utc_datetime):
+    """Approximate solar longitude for use only if Astropy time conversion fails."""
+    magic = 367 * utc_datetime.year - int(
+        7 * (utc_datetime.year + int((utc_datetime.month + 9) / 12)) / 4
+    ) + int(275 * utc_datetime.month / 9) + utc_datetime.day + 1721013.5
+    hours = utc_datetime.hour + utc_datetime.minute / 60.0 + utc_datetime.second / 3600.0
+    jd = magic + hours / 24.0
+    n = jd - 2451545.0
+    mean_longitude = 280.460 + 0.9856474 * n
+    mean_anomaly = 357.528 + 0.9856003 * n
+    longitude = mean_longitude + 1.915 * math.sin(math.radians(mean_anomaly))
+    longitude += 0.020 * math.sin(2 * math.radians(mean_anomaly))
+    return float(longitude % 360.0)
+
+
 def _solar_longitude(utc_datetime):
     """
     Compute the solar longitude (lambda_sol) in degrees [0, 360) for a given UTC date.
-    Uses the standard astronomical convention where lambda_sol = 0° at the vernal
-    equinox (the J2000 epoch). Combines astropy (Julian date conversion) with the
-    classic high-precision solar longitude equation of the center.
+    Uses Astropy solar coordinates, with an approximate fallback if unavailable.
     """
     try:
-        t = Time(utc_datetime, format="iso", scale="utc")
-        jd = t.jd
+        time = Time(utc_datetime, scale="utc")
+        sun = get_sun(time).transform_to(GeocentricTrueEcliptic(equinox=time))
+        return float(sun.lon.deg % 360.0)
     except Exception:
         global _solar_longitude_fallback_warned
         if not _solar_longitude_fallback_warned:
             logger.warning("Astropy solar-longitude conversion failed; using approximate fallback.")
             _solar_longitude_fallback_warned = True
-        # Fallback Julian Date from pure datetime when astropy is unavailable
-        _magic = 367 * utc_datetime.year - int(7 * (utc_datetime.year + int((utc_datetime.month + 9) / 12)) / 4) + int(275 * utc_datetime.month / 9) + utc_datetime.day + 1721013.5
-        _h = utc_datetime.hour + utc_datetime.minute / 60.0 + utc_datetime.second / 3600.0
-        jd = _magic + _h / 24.0
+        return _approximate_solar_longitude(utc_datetime)
 
-    n = jd - 2451545.0  # days since J2000.0
-    # Mean longitude, mean anomaly, and equation of center for the Sun
-    L = 280.460 + 0.9856474 * n
-    g = 357.528 + 0.9856003 * n
-    lam = L + 1.915 * math.sin(math.radians(g)) + 0.020 * math.sin(2 * math.radians(g))
-    return float(lam % 360.0)
+    return _approximate_solar_longitude(utc_datetime)
 
 
 def calculate_fft_and_spectrogram(rows_fall):
