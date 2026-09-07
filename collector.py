@@ -16,6 +16,7 @@ TUNER_GAIN = "40.2"  # Hardware gain in dB
 THRESHOLD_DB = 12.0  # Detection threshold over dynamic noise floor (dB)
 
 TARGET_FREQ_HZ = 143050000  # GRAVES Radar frequency (143.050 MHz)
+SPEED_OF_LIGHT_M_S = 299792458.0
 SWEEP_RANGE = "143.025M:143.075M:20"  # FFT step 20 Hz for precise Doppler detection
 WINDOW_BW_HZ = 3000  # Monitored window +/- 1500 Hz
 GUARD_BAND_HZ = 5000  # Sideband width for background noise evaluation
@@ -44,7 +45,7 @@ def init_db():
             lasting_scans INTEGER,
             freq_shift INTEGER,
             max_snr REAL,
-            radial_wind_ms REAL
+            LOS_speed REAL
         )
     """)
 
@@ -56,7 +57,7 @@ def init_db():
         "lasting_scans": "INTEGER",
         "freq_shift": "INTEGER",
         "max_snr": "REAL",
-        "radial_wind_ms": "REAL",
+        "LOS_speed": "REAL",
     }
 
     for col_name, col_type in required_columns.items():
@@ -69,16 +70,24 @@ def init_db():
 
 def count_spectral_peaks(spectrum_slice, threshold_snr, noise_floor):
     """
-    Evaluates spectral power profiles to detect distinct local maxima (peaks).
-    Returns the count of local peaks exceeding the threshold.
+    Count real local spectral maxima above the detection threshold.
+
+    Important: do not force a minimum of one peak. The stored peaks_count is
+    an event-shape metric, so a scan with no qualifying local maximum must
+    contribute zero peaks.
     """
     peaks = 0
-    arr = np.array(spectrum_slice)
+    arr = np.asarray(spectrum_slice)
+
+    if len(arr) < 3:
+        return 0
+
     for i in range(1, len(arr) - 1):
         if arr[i] > arr[i - 1] and arr[i] > arr[i + 1]:
             if (arr[i] - noise_floor) >= threshold_snr:
                 peaks += 1
-    return max(1, peaks)
+
+    return peaks
 
 
 def main():
@@ -113,6 +122,8 @@ def main():
     # Detector state variables
     in_event = False
     event_start_time = None
+    last_event_frame_time = None
+    event_intervals = []
     scans_count = 0
     total_peaks_detected = 0
     max_snr_in_event = -999.0
@@ -176,11 +187,19 @@ def main():
                 if not in_event:
                     in_event = True
                     event_start_time = now_utc
+                    last_event_frame_time = now_utc
+                    event_intervals = []
                     scans_count = 1
                     total_peaks_detected = current_scan_peaks
                     max_snr_in_event = current_snr
                     dominant_freq_shift = current_freq_shift
                 else:
+                    if last_event_frame_time is not None:
+                        dt_seconds = (now_utc - last_event_frame_time).total_seconds()
+                        if 0.0 < dt_seconds < 10.0:
+                            event_intervals.append(dt_seconds)
+
+                    last_event_frame_time = now_utc
                     scans_count += 1
                     total_peaks_detected += current_scan_peaks
                     if current_snr > max_snr_in_event:
@@ -195,10 +214,32 @@ def main():
 
             else:
                 if in_event:
-                    # Echo complete -> Calculate event parameters
-                    duration_ms = int(scans_count * 200)
+                    # Echo complete -> calculate the real event duration from
+                    # rtl_power timestamps. The first frame has its own integration
+                    # interval, so include one representative frame interval.
+                    if event_start_time is not None and last_event_frame_time is not None:
+                        elapsed_seconds = (last_event_frame_time - event_start_time).total_seconds()
+                    else:
+                        elapsed_seconds = 0.0
 
-                    radial_wind_ms = round((dominant_freq_shift * 299792458.0 / (2.0 * TARGET_FREQ_HZ)), 2)
+                    if event_intervals:
+                        frame_interval_seconds = float(np.median(event_intervals))
+                    else:
+                        frame_interval_seconds = 0.2
+
+                    duration_ms = int(round(
+                        max(0.0, elapsed_seconds) * 1000.0
+                        + frame_interval_seconds * 1000.0
+                    ))
+
+                    # Doppler-derived line-of-sight (LOS) velocity in km/s.
+                    # rtl_power provides the measured spectral peak; this conversion
+                    # is performed here from the Doppler frequency shift.
+                    LOS_speed = round(
+                        dominant_freq_shift * SPEED_OF_LIGHT_M_S
+                        / (2.0 * TARGET_FREQ_HZ * 1000.0),
+                        3
+                    )
 
                     if duration_ms >= MIN_DURATION_MS:
                         date_str = event_start_time.strftime("%Y-%m-%d")
@@ -209,11 +250,11 @@ def main():
                         cur = conn.cursor()
                         cur.execute("PRAGMA busy_timeout = 5000")
                         cur.execute("""
-                            INSERT INTO automatic_data 
-                            (utc_date, utc_time, event_status, lasting_ms, peaks_count, lasting_scans, freq_shift, max_snr, radial_wind_ms)
+                            INSERT INTO automatic_data
+                            (utc_date, utc_time, event_status, lasting_ms, peaks_count, lasting_scans, freq_shift, max_snr, LOS_speed)
                             VALUES (?, ?, 'Fall', ?, ?, ?, ?, ?, ?)
                         """, (date_str, time_str, duration_ms, total_peaks_detected, scans_count, dominant_freq_shift,
-                              round(max_snr_in_event, 2), radial_wind_ms))
+                              round(max_snr_in_event, 2), LOS_speed))
                         conn.commit()
                         conn.close()
 
@@ -222,16 +263,18 @@ def main():
                         print(f"  ├─ Duration   : {duration_ms} ms ({scans_count} scans)")
                         print(f"  ├─ Peak SNR   : {max_snr_in_event:.2f} dB")
                         print(f"  ├─ Doppler    : {dominant_freq_shift:+d} Hz (Echo Freq: {(TARGET_FREQ_HZ + dominant_freq_shift) / 1e6:.6f} MHz)")
-                        print(f"  ├─ Wind Speed : {radial_wind_ms} m/s")
+                        print(f"  ├─ LOS Speed    : {LOS_speed:+.3f} km/s")
                         print(f"  └─ Peak Count : {total_peaks_detected}")
                         print("=" * 70 + "\n", flush=True)
 
                     in_event = False
+                    event_start_time = None
+                    last_event_frame_time = None
+                    event_intervals = []
                     scans_count = 0
                     total_peaks_detected = 0
                     max_snr_in_event = -999.0
                     dominant_freq_shift = 0
-                    radial_wind_ms = 0.0
 
                 # ZAKOMENTOVANÉ PRE BEH V SYSTEMD: Quiescent background stream display
                 # print(

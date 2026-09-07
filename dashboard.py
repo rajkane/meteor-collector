@@ -54,9 +54,6 @@ last_processed_id = 0
 # Filtering limits
 LEGACY_BLOCKED_EVENT_IDS = {534}
 MAX_CAPTURE_MS = 50_000
-NON_METEOR_LONG_MS = 20_000
-NON_METEOR_DRIFT_HZ = 800
-NON_METEOR_MIN_PEAKS_LONG = 3
 NON_METEOR_LOW_PEAK_RATIO = 0.20
 
 # Spectrogram configuration
@@ -67,7 +64,7 @@ GRAVES_FREQUENCY_HZ = 143_050_000
 SPEED_OF_LIGHT_M_S = 299_792_458
 ELECTRON_CLASSICAL_RADIUS_M = 2.817_940_3262e-15
 TRAIL_DIFFUSION_COEFFICIENT_M2_S = 2.0
-TOP_RECORD_MODEL_VERSION = "4"
+TOP_RECORD_MODEL_VERSION = "7"
 
 # Spectrogram bin details: _bin_details[row_idx][col_idx] = {"count":N, "meteors":[{...}, ...]}.
 # Filled by calculate_fft_and_spectrogram and served on-demand by /api/bin.
@@ -96,6 +93,35 @@ NORTHERN_SHOWERS = [
 ]
 
 
+def recalculate_los_speed(cur):
+    """Keep LOS_speed synchronized with the measured Doppler frequency shift.
+
+    rtl_power does not provide LOS velocity directly. It provides the spectrum;
+    the collector identifies the dominant peak and stores its frequency shift.
+    LOS_speed is then derived deterministically from that shift.
+
+    The database value is stored in km/s. Historical rows are recalculated from
+    freq_shift so older, incorrectly scaled LOS_speed values are corrected.
+    """
+    cur.execute("PRAGMA table_info(automatic_data)")
+    columns = {row[1] for row in cur.fetchall()}
+
+    if "LOS_speed" not in columns:
+        cur.execute("ALTER TABLE automatic_data ADD COLUMN LOS_speed REAL")
+
+    if "freq_shift" not in columns:
+        return
+
+    cur.execute("""
+        UPDATE automatic_data
+        SET LOS_speed = ROUND(
+            CAST(freq_shift AS REAL) * ? / (2.0 * ? * 1000.0),
+            3
+        )
+        WHERE freq_shift IS NOT NULL
+    """, (SPEED_OF_LIGHT_M_S, GRAVES_FREQUENCY_HZ))
+
+
 def _row_value(row, key, default=0):
     try:
         value = row[key]
@@ -105,36 +131,45 @@ def _row_value(row, key, default=0):
 
 
 def is_probable_meteor_row(row):
-    """Filter out artifacts and non-meteor echoes."""
+    """Filter out obvious capture artifacts while keeping physical parameters diagnostic."""
     lasting_ms = int(_row_value(row, "lasting_ms", 0))
     peaks_count = int(_row_value(row, "peaks_count", 0))
     lasting_scans = int(_row_value(row, "lasting_scans", 0))
-    freq_shift = abs(int(_row_value(row, "freq_shift", 0)))
-    radial_wind = _row_value(row, "radial_wind_ms", None)
-    if radial_wind is not None:
-        radial_wind = abs(float(radial_wind))
+
+    # LOS_speed is the Doppler-derived radial velocity equivalent stored
+    # by collector.py. It is deliberately NOT used as a hard meteor/non-meteor
+    # cut here: without an independent atmospheric-wind measurement, an
+    # absolute velocity limit would be arbitrary and could reject real echoes.
+    LOS_speed = _row_value(row, "LOS_speed", None)
+    if LOS_speed is not None:
+        try:
+            LOS_speed = abs(float(LOS_speed))
+            if not math.isfinite(LOS_speed):
+                LOS_speed = None
+        except (TypeError, ValueError):
+            LOS_speed = None
+
+    # peaks_count is the total number of real local spectral maxima accumulated
+    # over the event. It is no longer artificially forced to one peak per scan
+    # by collector.py, so it can be used as a meaningful event-shape feature.
     peak_ratio = (peaks_count / lasting_scans) if lasting_scans > 0 else 0.0
 
-    # Keep the existing 800 Hz rejection limit, but apply it through the
-    # stored radial_wind_ms value when available. This is the same Doppler
-    # quantity converted to m/s by collector.py; freq_shift remains the
-    # fallback for legacy rows without radial_wind_ms.
-    max_radial_wind_ms = (NON_METEOR_DRIFT_HZ * SPEED_OF_LIGHT_M_S) / (2.0 * GRAVES_FREQUENCY_HZ)
+    # Keep the original hard safety limit for runaway/continuous captures.
+    if lasting_ms <= 0 or lasting_ms >= MAX_CAPTURE_MS:
+        return False
 
-    if lasting_ms >= MAX_CAPTURE_MS:
-        return False
-    if lasting_ms >= NON_METEOR_LONG_MS:
-        return False
-    if lasting_ms >= 10_000 and peaks_count <= NON_METEOR_MIN_PEAKS_LONG:
-        return False
+    # A long event with no detected spectral peak at all is an obvious
+    # pathological capture. Do not reject long events merely because they are
+    # long, and do not reject them because LOS_speed is large.
     if lasting_ms >= 10_000:
-        if radial_wind is not None:
-            if radial_wind >= max_radial_wind_ms:
-                return False
-        elif freq_shift >= NON_METEOR_DRIFT_HZ:
+        if peaks_count <= 0:
             return False
-    if lasting_ms >= 15_000 and peak_ratio < NON_METEOR_LOW_PEAK_RATIO:
-        return False
+
+        # For valid collector records, peak_ratio describes the amount of
+        # spectral peak structure per integrated scan. A very low value on a
+        # long event is suspicious, but this threshold is intentionally mild.
+        if lasting_scans > 0 and peak_ratio < 0.20:
+            return False
 
     return True
 
@@ -153,7 +188,7 @@ def init_top_meteor_records(cur):
             size_mm REAL NOT NULL,
             weight_mg REAL NOT NULL,
             q_el_per_m REAL NOT NULL,
-            radial_wind_ms REAL,
+            LOS_speed REAL,
             peaks_count INTEGER,
             recorded_at TEXT NOT NULL
         )
@@ -170,18 +205,18 @@ def init_top_meteor_records(cur):
             size_mm REAL NOT NULL,
             weight_mg REAL NOT NULL,
             q_el_per_m REAL NOT NULL,
-            radial_wind_ms REAL,
+            LOS_speed REAL,
             peaks_count INTEGER,
             recorded_at TEXT NOT NULL
         )
     """)
 
-    # Migrate existing derived tables created before radial_wind_ms existed.
+    # Ensure derived tables have the current LOS_speed and peaks_count columns.
     for table_name in ("top_meteor_records", "strongest_echo_records"):
         cur.execute(f"PRAGMA table_info({table_name})")
         columns = {row[1] for row in cur.fetchall()}
-        if "radial_wind_ms" not in columns:
-            cur.execute(f"ALTER TABLE {table_name} ADD COLUMN radial_wind_ms REAL")
+        if "LOS_speed" not in columns:
+            cur.execute(f"ALTER TABLE {table_name} ADD COLUMN LOS_speed REAL")
         if "peaks_count" not in columns:
             cur.execute(f"ALTER TABLE {table_name} ADD COLUMN peaks_count INTEGER")
 
@@ -268,13 +303,13 @@ def insert_meteor_record(cur, table_name, row, values):
     cur.execute(f"""
         INSERT OR IGNORE INTO {table_name} (
             source_event_id, utc_date, utc_time, lasting_ms, max_snr,
-            event_score, size_mm, weight_mg, q_el_per_m, radial_wind_ms, peaks_count, recorded_at
+            event_score, size_mm, weight_mg, q_el_per_m, LOS_speed, peaks_count, recorded_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         int(row["id"]), row["utc_date"], row["utc_time"], values["lasting_ms"],
         values["max_snr"], values["event_score"], values["size_mm"],
         values["weight_mg"], values["q_el_per_m"],
-        _row_value(row, "radial_wind_ms", None),
+        _row_value(row, "LOS_speed", None),
         int(_row_value(row, "peaks_count", 0)),
         recorded_at
     ))
@@ -362,7 +397,7 @@ def update_top_meteor_records(cur, rows):
 def get_current_top_meteor(cur, table_name):
     """Return the latest persistent record from one category for the Web API."""
     cur.execute(f"""
-        SELECT source_event_id, utc_date, utc_time, lasting_ms, max_snr, size_mm, weight_mg, q_el_per_m, radial_wind_ms, peaks_count
+        SELECT source_event_id, utc_date, utc_time, lasting_ms, max_snr, size_mm, weight_mg, q_el_per_m, LOS_speed, peaks_count
         FROM {table_name}
         ORDER BY id DESC
         LIMIT 1
@@ -376,7 +411,7 @@ def get_current_top_meteor(cur, table_name):
         "snr": round(row["max_snr"], 2) if row["max_snr"] is not None else None,
         "size": round(row["size_mm"], 2), "weight": round(row["weight_mg"], 2),
         "q": f"{row['q_el_per_m']:.2e}",
-        "radial_wind_ms": round(float(row["radial_wind_ms"]), 2) if row["radial_wind_ms"] is not None else None,
+        "LOS_speed": round(float(row["LOS_speed"]), 3) if row["LOS_speed"] is not None else None,
         "peaks": int(row["peaks_count"]) if row["peaks_count"] is not None else 0,
         "date": row["utc_date"], "time": row["utc_time"]
     }
@@ -470,7 +505,7 @@ def calculate_fft_and_spectrogram(rows_fall):
                 "lasting_ms": float(row["lasting_ms"]),
                 "peaks_count": row["peaks_count"],
                 "freq_shift": row["freq_shift"],
-                "radial_wind_ms": row["radial_wind_ms"],
+                "LOS_speed": row["LOS_speed"],
                 "snr": row["max_snr"]
             })
 
@@ -547,6 +582,7 @@ def update_dashboard_state():
         cur = conn.cursor()
 
         cur.execute("PRAGMA busy_timeout = 5000")
+        recalculate_los_speed(cur)
         normalize_utc_time_precision(cur)
         ensure_top_meteor_records(cur)
         conn.commit()
@@ -788,7 +824,7 @@ canvas { width:100% !important; height:250px !important; }
         <div class="top-item"><label>Size</label><span id="longest_size">~ -</span><span class="unit">mm</span></div>
         <div class="top-item"><label>Weight</label><span id="longest_weight">~ -</span><span class="unit">mg</span></div>
         <div class="top-item"><label>q (Density)</label><span id="longest_q">~ -</span><span class="unit">el/m</span></div>
-        <div class="top-item"><label>Radial Wind</label><span id="longest_radial_wind">~ -</span><span class="unit">m/s</span></div>
+        <div class="top-item"><label>LOS Speed</label><span id="longest_LOS_speed">~ -</span><span class="unit">km/s</span></div>
          <div class="top-item"><label>Peaks</label><span id="longest_peaks">-</span></div>
     </div>
     <div style="text-align:center; margin-top:15px; font-size:12px; color:#555;" id="longest_date_info"></div>
@@ -802,7 +838,7 @@ canvas { width:100% !important; height:250px !important; }
         <div class="top-item"><label>Size</label><span id="strongest_size">~ -</span><span class="unit">mm</span></div>
         <div class="top-item"><label>Weight</label><span id="strongest_weight">~ -</span><span class="unit">mg</span></div>
         <div class="top-item"><label>q (Density)</label><span id="strongest_q">~ -</span><span class="unit">el/m</span></div>
-        <div class="top-item"><label>Radial Wind</label><span id="strongest_radial_wind">~ -</span><span class="unit">m/s</span></div>
+        <div class="top-item"><label>LOS Speed</label><span id="strongest_LOS_speed">~ -</span><span class="unit">km/s</span></div>
          <div class="top-item"><label>Peaks</label><span id="strongest_peaks">-</span></div>
     </div>
     <div style="text-align:center; margin-top:15px; font-size:12px; color:#555;" id="strongest_date_info"></div>
@@ -841,7 +877,7 @@ canvas { width:100% !important; height:250px !important; }
                 <thead>
                     <tr>
                         <th>ID</th><th>Date (UTC)</th><th>Time</th><th>Dur. (ms)</th>
-                        <th>Dopp. (Hz)</th><th>Radial Wind (m/s)</th><th>SNR (dB)</th><th>Peaks</th>
+                        <th>Dopp. (Hz)</th><th>LOS Speed (km/s)</th><th>SNR (dB)</th><th>Peaks</th>
                     </tr>
                 </thead>
                 <tbody></tbody>
@@ -1090,8 +1126,8 @@ function openBinModal(rowIdx, colIdx, year){
                     m.time || '-',
                     m.lasting_ms !== undefined ? Math.round(m.lasting_ms) : '-',
                     m.freq_shift !== undefined ? m.freq_shift : '-',
-                    m.radial_wind_ms !== undefined && m.radial_wind_ms !== null
-                        ? Number(m.radial_wind_ms).toFixed(2)
+                    m.LOS_speed !== undefined && m.LOS_speed !== null
+                        ? Number(m.LOS_speed).toFixed(3)
                         : '-',
                     m.snr !== undefined ? m.snr : '-',
                     m.peaks_count !== undefined ? m.peaks_count : '-'
@@ -1137,9 +1173,9 @@ function update(){
             document.getElementById(prefix + '_size').innerText = "~ " + top.size;
             document.getElementById(prefix + '_weight').innerText = "~ " + top.weight;
             document.getElementById(prefix + '_q').innerText = "~ " + top.q;
-            document.getElementById(prefix + '_radial_wind').innerText =
-                top.radial_wind_ms !== null && top.radial_wind_ms !== undefined
-                    ? "~ " + Number(top.radial_wind_ms).toFixed(2)
+            document.getElementById(prefix + '_LOS_speed').innerText =
+                top.LOS_speed !== null && top.LOS_speed !== undefined
+                    ? "~ " + Number(top.LOS_speed).toFixed(3)
                     : "~ -";
             document.getElementById(prefix + '_peaks').innerText =
                 top.peaks !== null && top.peaks !== undefined ? top.peaks : "-";
@@ -1192,6 +1228,7 @@ if __name__ == "__main__":
             connection.row_factory = sqlite3.Row
             cursor = connection.cursor()
             cursor.execute("PRAGMA busy_timeout = 5000")
+            recalculate_los_speed(cursor)
             init_top_meteor_records(cursor)
             normalize_utc_time_precision(cursor)
             rebuild_top_meteor_records(cursor)
