@@ -4,12 +4,14 @@ import sqlite3
 import datetime
 import os
 import sys
+import logging
 import numpy as np
 
 # ==========================================
 # GRAVES RADAR DATA ACQUISITION CONFIG
 # ==========================================
-DB_PATH = "./hlohovec.sqlite3"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "hlohovec.sqlite3")
 TUNER_GAIN = "40.2"  # Hardware gain in dB
 THRESHOLD_DB = 12.0  # Detection threshold over dynamic noise floor (dB)
 
@@ -19,10 +21,16 @@ WINDOW_BW_HZ = 3000  # Monitored window +/- 1500 Hz
 GUARD_BAND_HZ = 5000  # Sideband width for background noise evaluation
 MIN_DURATION_MS = 100  # Minimum echo duration required for database store
 
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
+logger = logging.getLogger("meteor_collector")
+
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=5)
     cur = conn.cursor()
+    cur.execute("PRAGMA journal_mode = WAL")
+    cur.execute("PRAGMA synchronous = NORMAL")
+    cur.execute("PRAGMA busy_timeout = 5000")
 
     # 1. Create table if it does not exist yet
     cur.execute("""
@@ -92,7 +100,7 @@ def main():
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
             bufsize=1
         )
@@ -194,8 +202,9 @@ def main():
                         time_str = event_start_time.strftime("%H:%M:%S.%f")[:-3]
 
                         # Write measured event parameters to SQLite
-                        conn = sqlite3.connect(DB_PATH)
+                        conn = sqlite3.connect(DB_PATH, timeout=5)
                         cur = conn.cursor()
+                        cur.execute("PRAGMA busy_timeout = 5000")
                         cur.execute("""
                             INSERT INTO automatic_data 
                             (utc_date, utc_time, event_status, lasting_ms, peaks_count, lasting_scans, freq_shift, max_snr)
@@ -227,7 +236,9 @@ def main():
     except KeyboardInterrupt:
         print("\n\nTerminating DSP engine...", flush=True)
     finally:
-        proc.terminate()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

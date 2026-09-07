@@ -1,26 +1,28 @@
 import sqlite3
 import os
 import time
+import argparse
 
-OLD_DB = "/home/daniel/echoes/hlohovec/hlohovec.sqlite3"
-NEW_DB = "hlohovec_clean.sqlite3"
 BATCH_SIZE = 50_000
 
 
-def create_cleaned_db():
-    if not os.path.exists(OLD_DB):
-        print(f"Chyba: Súbor {OLD_DB} neexistuje!")
+def create_cleaned_db(old_db, new_db, overwrite=False):
+    if not os.path.exists(old_db):
+        print(f"Chyba: Súbor {old_db} neexistuje!")
         return
 
-    if os.path.exists(NEW_DB):
-        os.remove(NEW_DB)
+    if os.path.exists(new_db):
+        if not overwrite:
+            print(f"Chyba: Výstupný súbor {new_db} už existuje. Použi --overwrite.")
+            return
+        os.remove(new_db)
 
     print("Vytváram novú očistenú databázu (iba 'Fall')...")
 
-    conn_old = sqlite3.connect(OLD_DB)
+    conn_old = sqlite3.connect(old_db)
     cur_old = conn_old.cursor()
 
-    conn_new = sqlite3.connect(NEW_DB)
+    conn_new = sqlite3.connect(new_db)
     cur_new = conn_new.cursor()
 
     cur_new.execute("""
@@ -87,10 +89,15 @@ def create_cleaned_db():
     conn_new.close()
 
     elapsed = time.time() - start_time
-    new_size_mb = os.path.getsize(NEW_DB) / (1024 * 1024)
+    new_size_mb = os.path.getsize(new_db) / (1024 * 1024)
     print(f"\nHotovo za {elapsed:.2f} s!")
     print(f"Nová veľkosť databázy: {new_size_mb:.2f} MB")
 
 
 if __name__ == "__main__":
-    create_cleaned_db()
+    parser = argparse.ArgumentParser(description="Create a cleaned Fall-only meteor database.")
+    parser.add_argument("old_db", help="source SQLite database")
+    parser.add_argument("new_db", help="destination SQLite database")
+    parser.add_argument("--overwrite", action="store_true", help="replace an existing destination database")
+    arguments = parser.parse_args()
+    create_cleaned_db(arguments.old_db, arguments.new_db, arguments.overwrite)

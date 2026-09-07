@@ -14,7 +14,7 @@ The system consists of two main components:
 - **Real-time meteor echo detection** via DSP analysis (SNR, Doppler shift, spectral peak count)
 - **Event persistence** into a SQLite database (duration, SNR, Doppler shift, scan/peak counts)
 - **Web dashboard** with an overview of statistics over the last hour / day / month / year
-- **Persistent all-time meteor records** with measured duration and SNR plus estimated size, mass, and electron line density
+- **Persistent all-time records** for the longest and strongest meteor echoes
 - **Lomb-Scargle periodicity analysis** to reveal long-term meteor activity cycles
 - **Yearly spectrogram** (waterfall heatmap) of meteor activity intensity by day
 - **Automated data refresh** in the dashboard at 15-minute intervals (APScheduler)
@@ -57,6 +57,9 @@ The main parameters are defined at the top of `collector.py`:
 | `SWEEP_RANGE` | `143.025M:143.075M:20` | Frequency span and FFT step [Hz] |
 | `MIN_DURATION_MS` | `100` | Minimum echo duration required for storage |
 
+The collector always resolves its SQLite database relative to `collector.py`, so it
+uses the same `hlohovec.sqlite3` file regardless of the service working directory.
+
 ---
 
 ## 🖥️ Running
@@ -77,6 +80,16 @@ python dashboard.py
 
 The dashboard will be available at `http://localhost:5000` (or `http://SERVER_IP:5000` from other devices on the network).
 
+To rebuild both derived record histories after changing a ranking rule or an
+estimation formula, run:
+
+```bash
+python dashboard.py --rebuild-top-records
+```
+
+The collector enables SQLite WAL mode and both applications use a busy timeout, so
+the dashboard can read while new detections are being written.
+
 ---
 
 ## 🔗 Web API
@@ -89,16 +102,18 @@ GET /api/data
 
 Returns all dashboard data (statistics, charts, top meteor, FFT data, spectrogram) in JSON format.
 
-The top-meteor panel displays a persistent all-time record. Its `SNR` is the measured
-maximum event SNR in dB; size, weight, and electron line density are derived estimates.
-Records with available SNR use the event score:
+The dashboard displays two persistent all-time records. `Longest Echo` ranks filtered
+detections by `lasting_ms`. `Strongest Echo` ranks only detections with measured SNR
+by the event score:
 
 ```
 event_score = duration_seconds * 10 ** (max_snr / 10)
 ```
 
-Historical records without SNR retain duration as their fallback score. Every event
-that exceeds the current score is saved to the record history.
+Each category stores only the sequence of events that set a new record. `SNR` is the
+measured maximum event SNR in dB; size, weight, and electron line density are derived
+estimates. The derived line density uses the overdense-trail relation with GRAVES
+frequency `143.050 MHz` and diffusion coefficient $D = 2.0\ \mathrm{m^2/s}$.
 
 ---
 
@@ -118,7 +133,9 @@ Table `automatic_data`:
 | `freq_shift` | INTEGER | Dominant Doppler shift [Hz] |
 | `max_snr` | REAL | Maximum SNR during the event [dB] |
 
-Table `top_meteor_records` is created and maintained by `dashboard.py`:
+Table `top_meteor_records` stores the record history for `Longest Echo`. Table
+`strongest_echo_records` has the identical schema and stores the `Strongest Echo`
+history. Both are created and maintained by `dashboard.py`:
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -133,6 +150,32 @@ Table `top_meteor_records` is created and maintained by `dashboard.py`:
 | `weight_mg` | REAL | Estimated meteoroid mass [mg] |
 | `q_el_per_m` | REAL | Estimated electron line density [el/m] |
 | `recorded_at` | TEXT | UTC time when the record was stored |
+
+Table `blocked_events` stores event IDs intentionally excluded from dashboard products,
+with an audit reason and timestamp.
+
+---
+
+## Testing and Migration
+
+Run the automated core tests with:
+
+```bash
+python -m unittest -v test_dashboard
+```
+
+Create a cleaned, Fall-only database with explicit input and output paths:
+
+```bash
+python migration_old_data.py input.sqlite3 hlohovec_clean.sqlite3
+```
+
+Use `--overwrite` only when replacing an existing destination database intentionally.
+
+On the Raspberry Pi, the collector and dashboard run through
+`meteor-collector.service` and `meteor-dashboard.service`. After deploying source-code
+changes, restart the affected service with `sudo systemctl restart meteor-collector` or
+`sudo systemctl restart meteor-dashboard`.
 
 ---
 

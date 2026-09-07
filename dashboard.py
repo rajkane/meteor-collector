@@ -2,6 +2,7 @@ import sqlite3
 import os
 import datetime
 import calendar
+import argparse
 
 import math
 import logging
@@ -33,7 +34,7 @@ if not logger.handlers:
 # Global state exposed through the Web API
 state = {
     "stats": {"last_hour": 0, "today": 0, "month": 0, "last_time": "-", "last_dur": "-"},
-    "top_meteor": {"id": "-", "duration": "-", "size": "-", "weight": "-", "q": "-", "date": "-", "time": "-"},
+    "top_meteors": {"longest": {}, "strongest": {}},
     "charts": {
         "h24": {"labels": [f"{h:02d}" for h in range(24)], "data": [0] * 24},
         "month": {"labels": [f"{d:02d}" for d in range(1, 31)], "data": [0] * 30}
@@ -50,7 +51,7 @@ memory_rows = []
 last_processed_id = 0
 
 # Filtering limits
-BLOCKED_TOP_IDS = {534}  # Manually blocked dataset IDs (known artifacts)
+LEGACY_BLOCKED_EVENT_IDS = {534}
 MAX_CAPTURE_MS = 50_000
 NON_METEOR_LONG_MS = 20_000
 NON_METEOR_DRIFT_HZ = 800
@@ -60,15 +61,18 @@ NON_METEOR_LOW_PEAK_RATIO = 0.20
 # Spectrogram configuration
 SPECTROGRAM_YEARS = 5  # Number of years shown on the vertical axis
 SOLAR_LONGITUDE_BINS = 360  # Lambda_sol range 0-360 degrees on the horizontal axis
+MEMORY_RETENTION_DAYS = (SPECTROGRAM_YEARS + 1) * 366
 GRAVES_FREQUENCY_HZ = 143_050_000
 SPEED_OF_LIGHT_M_S = 299_792_458
 ELECTRON_CLASSICAL_RADIUS_M = 2.817_940_3262e-15
 TRAIL_DIFFUSION_COEFFICIENT_M2_S = 2.0
+TOP_RECORD_MODEL_VERSION = "2"
 
 # Spectrogram bin details: _bin_details[row_idx][col_idx] = {"count":N, "meteors":[{...}, ...]}.
 # Filled by calculate_fft_and_spectrogram and served on-demand by /api/bin.
 _bin_details = [[None] * SOLAR_LONGITUDE_BINS for _ in range(SPECTROGRAM_YEARS)]
 _bin_years = []
+_solar_longitude_fallback_warned = False
 
 # Major Northern-Hemisphere meteor showers: (name, solar longitude [deg])
 # Sorted by ascending solar longitude for a logical legend/line order.
@@ -122,7 +126,7 @@ def is_probable_meteor_row(row):
 
 
 def init_top_meteor_records(cur):
-    """Create persistent storage for the sequence of all-time record meteors."""
+    """Create persistent storage for longest and strongest meteor records."""
     cur.execute("""
         CREATE TABLE IF NOT EXISTS top_meteor_records (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -138,6 +142,45 @@ def init_top_meteor_records(cur):
             recorded_at TEXT NOT NULL
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS strongest_echo_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_event_id INTEGER NOT NULL UNIQUE,
+            utc_date TEXT NOT NULL,
+            utc_time TEXT NOT NULL,
+            lasting_ms INTEGER NOT NULL,
+            max_snr REAL NOT NULL,
+            event_score REAL NOT NULL,
+            size_mm REAL NOT NULL,
+            weight_mg REAL NOT NULL,
+            q_el_per_m REAL NOT NULL,
+            recorded_at TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS dashboard_metadata (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS blocked_events (
+            source_event_id INTEGER PRIMARY KEY,
+            reason TEXT NOT NULL,
+            blocked_at TEXT NOT NULL
+        )
+    """)
+    for event_id in LEGACY_BLOCKED_EVENT_IDS:
+        cur.execute("""
+            INSERT OR IGNORE INTO blocked_events (source_event_id, reason, blocked_at)
+            VALUES (?, 'Known artifact migrated from dashboard configuration', ?)
+        """, (event_id, datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")))
+
+
+def get_blocked_event_ids(cur):
+    """Return the auditable set of event IDs excluded from dashboard products."""
+    cur.execute("SELECT source_event_id FROM blocked_events")
+    return {int(row[0]) for row in cur.fetchall()}
 
 
 def normalize_utc_time_precision(cur):
@@ -167,8 +210,6 @@ def calculate_top_meteor_values(row):
     dur_s = lasting_ms / 1000.0
     max_snr = _row_value(row, "max_snr", None)
 
-    # Historical rows do not always contain SNR. When available, rank by
-    # duration-weighted linear SNR; otherwise retain the duration-based legacy score.
     if max_snr is not None and float(max_snr) > 0 and dur_s > 0:
         event_score = dur_s * (10 ** (float(max_snr) / 10.0))
     else:
@@ -193,11 +234,11 @@ def calculate_top_meteor_values(row):
     }
 
 
-def insert_top_meteor_record(cur, row, values):
-    """Insert a new all-time record into persistent storage."""
+def insert_meteor_record(cur, table_name, row, values):
+    """Insert a record into one of the persistent all-time record histories."""
     recorded_at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-    cur.execute("""
-        INSERT INTO top_meteor_records (
+    cur.execute(f"""
+        INSERT OR IGNORE INTO {table_name} (
             source_event_id, utc_date, utc_time, lasting_ms, max_snr,
             event_score, size_mm, weight_mg, q_el_per_m, recorded_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -209,11 +250,9 @@ def insert_top_meteor_record(cur, row, values):
 
 
 def rebuild_top_meteor_records(cur):
-    """Build the full record sequence from all historical detections once."""
-    cur.execute("SELECT COUNT(*) FROM top_meteor_records")
-    if cur.fetchone()[0] > 0:
-        return
-
+    """Build independent duration and SNR-weighted record histories."""
+    cur.execute("DELETE FROM top_meteor_records")
+    cur.execute("DELETE FROM strongest_echo_records")
     cur.execute("""
         SELECT * FROM automatic_data
         WHERE event_status='Fall' AND lasting_ms < ?
@@ -221,48 +260,79 @@ def rebuild_top_meteor_records(cur):
     """, (MAX_CAPTURE_MS,))
     rows = cur.fetchall()
 
-    best_score = None
-    inserted = 0
+    blocked_event_ids = get_blocked_event_ids(cur)
+    longest_duration = None
+    strongest_score = None
+    longest_inserted = 0
+    strongest_inserted = 0
     for row in rows:
-        if int(row["id"]) in BLOCKED_TOP_IDS or not is_probable_meteor_row(row):
+        if int(row["id"]) in blocked_event_ids or not is_probable_meteor_row(row):
             continue
         values = calculate_top_meteor_values(row)
-        if best_score is None or values["event_score"] > best_score:
-            insert_top_meteor_record(cur, row, values)
-            best_score = values["event_score"]
-            inserted += 1
+        if longest_duration is None or values["lasting_ms"] > longest_duration:
+            insert_meteor_record(cur, "top_meteor_records", row, values)
+            longest_duration = values["lasting_ms"]
+            longest_inserted += 1
+        if values["max_snr"] is not None and (
+            strongest_score is None or values["event_score"] > strongest_score
+        ):
+            insert_meteor_record(cur, "strongest_echo_records", row, values)
+            strongest_score = values["event_score"]
+            strongest_inserted += 1
 
-    logger.info("[TOP] Rebuilt %d historical top meteor record(s).", inserted)
+    logger.info(
+        "[TOP] Rebuilt %d longest and %d strongest meteor records.",
+        longest_inserted, strongest_inserted
+    )
+
+
+def ensure_top_meteor_records(cur):
+    """Rebuild derived record histories when their ranking model changes."""
+    init_top_meteor_records(cur)
+    cur.execute("SELECT value FROM dashboard_metadata WHERE key='top_record_model_version'")
+    current = cur.fetchone()
+    if current and current[0] == TOP_RECORD_MODEL_VERSION:
+        return
+
+    rebuild_top_meteor_records(cur)
+    cur.execute("""
+        INSERT INTO dashboard_metadata (key, value)
+        VALUES ('top_record_model_version', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    """, (TOP_RECORD_MODEL_VERSION,))
 
 
 def update_top_meteor_records(cur, rows):
-    """Append a record only when a new event beats the current all-time score."""
-    candidates = []
+    """Append new duration and SNR-weighted all-time records."""
+    cur.execute("SELECT lasting_ms FROM top_meteor_records ORDER BY id DESC LIMIT 1")
+    current_longest = cur.fetchone()
+    longest_duration = int(current_longest[0]) if current_longest else None
+    cur.execute("SELECT event_score FROM strongest_echo_records ORDER BY id DESC LIMIT 1")
+    current_strongest = cur.fetchone()
+    strongest_score = float(current_strongest[0]) if current_strongest else None
+
+    blocked_event_ids = get_blocked_event_ids(cur)
     for row in rows:
-        if int(row["id"]) in BLOCKED_TOP_IDS or not is_probable_meteor_row(row):
+        if int(row["id"]) in blocked_event_ids or not is_probable_meteor_row(row):
             continue
         values = calculate_top_meteor_values(row)
-        candidates.append((values["event_score"], row, values))
-
-    if not candidates:
-        return
-
-    cur.execute("SELECT event_score FROM top_meteor_records ORDER BY id DESC LIMIT 1")
-    current = cur.fetchone()
-    best_score = float(current[0]) if current and current[0] is not None else None
-
-    for score, row, values in sorted(candidates, key=lambda item: int(item[1]["id"])):
-        if best_score is None or score > best_score:
-            insert_top_meteor_record(cur, row, values)
-            best_score = score
-            logger.info("[TOP] New all-time meteor record: ID %s (score %.6g).", row["id"], score)
+        if longest_duration is None or values["lasting_ms"] > longest_duration:
+            insert_meteor_record(cur, "top_meteor_records", row, values)
+            longest_duration = values["lasting_ms"]
+            logger.info("[TOP] New longest echo: ID %s (%d ms).", row["id"], longest_duration)
+        if values["max_snr"] is not None and (
+            strongest_score is None or values["event_score"] > strongest_score
+        ):
+            insert_meteor_record(cur, "strongest_echo_records", row, values)
+            strongest_score = values["event_score"]
+            logger.info("[TOP] New strongest echo: ID %s (score %.6g).", row["id"], strongest_score)
 
 
-def get_current_top_meteor(cur):
-    """Return the latest stored all-time record formatted for the Web API."""
-    cur.execute("""
+def get_current_top_meteor(cur, table_name):
+    """Return the latest persistent record from one category for the Web API."""
+    cur.execute(f"""
         SELECT source_event_id, utc_date, utc_time, lasting_ms, max_snr, size_mm, weight_mg, q_el_per_m
-        FROM top_meteor_records
+        FROM {table_name}
         ORDER BY id DESC
         LIMIT 1
     """)
@@ -300,6 +370,10 @@ def _solar_longitude(utc_datetime):
         t = Time(utc_datetime, format="iso", scale="utc")
         jd = t.jd
     except Exception:
+        global _solar_longitude_fallback_warned
+        if not _solar_longitude_fallback_warned:
+            logger.warning("Astropy solar-longitude conversion failed; using approximate fallback.")
+            _solar_longitude_fallback_warned = True
         # Fallback Julian Date from pure datetime when astropy is unavailable
         _magic = 367 * utc_datetime.year - int(7 * (utc_datetime.year + int((utc_datetime.month + 9) / 12)) / 4) + int(275 * utc_datetime.month / 9) + utc_datetime.day + 1721013.5
         _h = utc_datetime.hour + utc_datetime.minute / 60.0 + utc_datetime.second / 3600.0
@@ -431,32 +505,45 @@ def update_dashboard_state():
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
 
-        init_top_meteor_records(cur)
+        cur.execute("PRAGMA busy_timeout = 5000")
         normalize_utc_time_precision(cur)
-        rebuild_top_meteor_records(cur)
+        ensure_top_meteor_records(cur)
         conn.commit()
+        blocked_event_ids = get_blocked_event_ids(cur)
 
         # The WHERE clause does not assume a record count - it fetches every row
         # created after the bookmark, whatever the volume may be.
-        cur.execute(
-            "SELECT * FROM automatic_data WHERE id > ? AND event_status='Fall' AND lasting_ms < ? ORDER BY id ASC",
-            (last_processed_id, MAX_CAPTURE_MS)
-        )
+        if last_processed_id == 0:
+            cutoff_date = (datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=MEMORY_RETENTION_DAYS)).isoformat()
+            cur.execute(
+                "SELECT * FROM automatic_data WHERE event_status='Fall' AND lasting_ms < ? AND utc_date >= ? ORDER BY id ASC",
+                (MAX_CAPTURE_MS, cutoff_date)
+            )
+        else:
+            cur.execute(
+                "SELECT * FROM automatic_data WHERE id > ? AND event_status='Fall' AND lasting_ms < ? ORDER BY id ASC",
+                (last_processed_id, MAX_CAPTURE_MS)
+            )
         new_rows = cur.fetchall()
 
+        cur.execute("SELECT COALESCE(MAX(id), 0) FROM automatic_data")
+        database_last_id = int(cur.fetchone()[0])
+
         if new_rows:
-            filtered_new = [r for r in new_rows if int(r["id"]) not in BLOCKED_TOP_IDS and is_probable_meteor_row(r)]
+            filtered_new = [r for r in new_rows if int(r["id"]) not in blocked_event_ids and is_probable_meteor_row(r)]
             memory_rows.extend(filtered_new)
             update_top_meteor_records(cur, filtered_new)
             conn.commit()
-            new_last = max(int(r["id"]) for r in new_rows)
-            if new_last > last_processed_id:
-                last_processed_id = new_last
             logger.info(f"[CRON] Fetched {len(new_rows)} new row(s), added {len(filtered_new)}, total in memory: {len(memory_rows)}")
         else:
             logger.info("[CRON] No new records in the database.")
 
-        top_data = get_current_top_meteor(cur)
+        last_processed_id = database_last_id
+
+        top_data = {
+            "longest": get_current_top_meteor(cur, "top_meteor_records"),
+            "strongest": get_current_top_meteor(cur, "strongest_echo_records"),
+        }
         conn.close()
 
         if not memory_rows:
@@ -498,7 +585,7 @@ def update_dashboard_state():
             "last_hour": hour_count, "today": today_count, "month": month_count,
             "last_time": last_time, "last_dur": last_dur
         }
-        state["top_meteor"] = top_data
+        state["top_meteors"] = top_data
         state["charts"]["h24"] = {"labels": hours, "data": hours_data}
         state["charts"]["month"] = {"labels": days_labels, "data": days_data}
 
@@ -507,9 +594,11 @@ def update_dashboard_state():
         logger.exception("Dashboard state update failed: %s", e)
 
 
-scheduler = BackgroundScheduler()
-scheduler.add_job(update_dashboard_state, 'cron', minute='0,15,30,45')
-scheduler.start()
+def start_scheduler():
+    scheduler = BackgroundScheduler()
+    scheduler.add_job(update_dashboard_state, 'cron', minute='0,15,30,45')
+    scheduler.start()
+    return scheduler
 
 
 @app.route("/api/data")
@@ -568,9 +657,10 @@ h1 { color:#00ff88; text-align:center; margin-bottom:5px; font-size:2em; }
 .chart-title { margin:0 0 10px 0; font-size:14px; text-transform:uppercase; letter-spacing:1px; text-align:center; }
 .spec-title { font-size:18px; margin-bottom:12px; }
 
-.top-card { background: linear-gradient(145deg, #1a2026, #151a1f); border: 2px solid #00ff88; padding: 25px; border-radius: 15px; margin-bottom: 20px; position: relative; }
+.top-records { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:15px; margin-bottom:20px; }
+.top-card { background: linear-gradient(145deg, #1a2026, #151a1f); border: 2px solid #00ff88; padding: 20px; border-radius: 10px; position: relative; }
 .top-card h2 { color: #00ff88; margin-top: 0; text-transform: uppercase; letter-spacing: 2px; text-align: center; }
-.top-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 20px; text-align: center; }
+.top-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; text-align: center; }
 .top-item label { display: block; color: #888; font-size: 14px; margin-bottom: 5px; }
 .top-item span { font-size: 24px; font-weight: bold; color: #fff; }
 .top-item .unit { font-size: 14px; color: #00ff88; margin-left: 4px; }
@@ -606,6 +696,8 @@ canvas { width:100% !important; height:250px !important; }
 .bin-empty { color:#8a8f96; text-align:center; padding:20px; font-size:13px; }
 
 @media(max-width:768px){ .card .big{font-size:50px;} #last_val{font-size:20px;}
+    .top-records{ grid-template-columns:1fr; }
+    .top-grid{ grid-template-columns:repeat(2, minmax(0, 1fr)); }
     .spec-lon-scale{ font-size:9px; }
     .spec-showers{ font-size:10px; gap:4px 8px; }
     .spec-shower-item{ white-space:normal; }
@@ -645,17 +737,31 @@ canvas { width:100% !important; height:250px !important; }
 <div class="card">Last Meteor<div id="last_val">-</div></div>
 </div>
 
+<div class="top-records">
 <div class="top-card">
-    <h2>TOP Meteor (All-Time Record)</h2>
+    <h2>Longest Echo</h2>
     <div class="top-grid">
-        <div class="top-item"><label>ID</label><span id="top_id">-</span></div>
-        <div class="top-item"><label>Duration</label><span id="top_dur">-</span><span class="unit">ms</span></div>
-        <div class="top-item"><label>SNR</label><span id="top_snr">-</span><span class="unit">dB</span></div>
-        <div class="top-item"><label>Size</label><span id="top_size">~ -</span><span class="unit">mm</span></div>
-        <div class="top-item"><label>Weight</label><span id="top_weight">~ -</span><span class="unit">mg</span></div>
-        <div class="top-item"><label>q (Density)</label><span id="top_q">-</span><span class="unit">el/m</span></div>
+        <div class="top-item"><label>ID</label><span id="longest_id">-</span></div>
+        <div class="top-item"><label>Duration</label><span id="longest_dur">-</span><span class="unit">ms</span></div>
+        <div class="top-item"><label>SNR</label><span id="longest_snr">-</span><span class="unit">dB</span></div>
+        <div class="top-item"><label>Size</label><span id="longest_size">~ -</span><span class="unit">mm</span></div>
+        <div class="top-item"><label>Weight</label><span id="longest_weight">~ -</span><span class="unit">mg</span></div>
+        <div class="top-item"><label>q (Density)</label><span id="longest_q">~ -</span><span class="unit">el/m</span></div>
     </div>
-    <div style="text-align:center; margin-top:15px; font-size:12px; color:#555;" id="top_date_info"></div>
+    <div style="text-align:center; margin-top:15px; font-size:12px; color:#555;" id="longest_date_info"></div>
+</div>
+<div class="top-card">
+    <h2>Strongest Echo</h2>
+    <div class="top-grid">
+        <div class="top-item"><label>ID</label><span id="strongest_id">-</span></div>
+        <div class="top-item"><label>Duration</label><span id="strongest_dur">-</span><span class="unit">ms</span></div>
+        <div class="top-item"><label>SNR</label><span id="strongest_snr">-</span><span class="unit">dB</span></div>
+        <div class="top-item"><label>Size</label><span id="strongest_size">~ -</span><span class="unit">mm</span></div>
+        <div class="top-item"><label>Weight</label><span id="strongest_weight">~ -</span><span class="unit">mg</span></div>
+        <div class="top-item"><label>q (Density)</label><span id="strongest_q">~ -</span><span class="unit">el/m</span></div>
+    </div>
+    <div style="text-align:center; margin-top:15px; font-size:12px; color:#555;" id="strongest_date_info"></div>
+</div>
 </div>
 
 <div class="grid-2">
@@ -975,16 +1081,18 @@ function update(){
         document.getElementById('month_val').innerText = d.stats.month;
         document.getElementById('last_val').innerText = d.stats.last_time + " (" + d.stats.last_dur + "s)";
 
-        const top = d.top_meteor;
-        if(top.id){
-            document.getElementById('top_id').innerText = top.id;
-            document.getElementById('top_dur').innerText = top.duration;
-            document.getElementById('top_snr').innerText = top.snr ?? "-";
-            document.getElementById('top_size').innerText = "~ " + top.size;
-            document.getElementById('top_weight').innerText = "~ " + top.weight;
-            document.getElementById('top_q').innerText = "~ " + top.q;
-            document.getElementById('top_date_info').innerText = top.date ? ("Detected on " + top.date + " at " + top.time + " UTC") : "";
+        function updateTopMeteor(prefix, top) {
+            if(!top || !top.id) return;
+            document.getElementById(prefix + '_id').innerText = top.id;
+            document.getElementById(prefix + '_dur').innerText = top.duration;
+            document.getElementById(prefix + '_snr').innerText = top.snr ?? "-";
+            document.getElementById(prefix + '_size').innerText = "~ " + top.size;
+            document.getElementById(prefix + '_weight').innerText = "~ " + top.weight;
+            document.getElementById(prefix + '_q').innerText = "~ " + top.q;
+            document.getElementById(prefix + '_date_info').innerText = top.date ? ("Detected on " + top.date + " at " + top.time + " UTC") : "";
         }
+        updateTopMeteor('longest', d.top_meteors.longest);
+        updateTopMeteor('strongest', d.top_meteors.strongest);
 
         if(!charts.c24) charts.c24=makeChart('c24', d.charts.h24.labels, d.charts.h24.data, '#00ff88', 'Today (Hourly)');
         else { charts.c24.data.labels=d.charts.h24.labels; charts.c24.data.datasets[0].data=d.charts.h24.data; charts.c24.update(); }
@@ -1021,5 +1129,25 @@ setTimeout(updateSpectrogram, 1000);
 
 
 if __name__ == "__main__":
-    update_dashboard_state()
-    app.run(host="0.0.0.0", port=5000)
+    parser = argparse.ArgumentParser(description="Meteor radar dashboard")
+    parser.add_argument("--rebuild-top-records", action="store_true", help="rebuild derived top-meteor histories")
+    args = parser.parse_args()
+
+    if args.rebuild_top_records:
+        with sqlite3.connect(DB_PATH, timeout=30) as connection:
+            connection.row_factory = sqlite3.Row
+            cursor = connection.cursor()
+            cursor.execute("PRAGMA busy_timeout = 5000")
+            init_top_meteor_records(cursor)
+            normalize_utc_time_precision(cursor)
+            rebuild_top_meteor_records(cursor)
+            cursor.execute("""
+                INSERT INTO dashboard_metadata (key, value)
+                VALUES ('top_record_model_version', ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """, (TOP_RECORD_MODEL_VERSION,))
+        logger.info("[TOP] Top-meteor histories rebuilt.")
+    else:
+        update_dashboard_state()
+        start_scheduler()
+        app.run(host="0.0.0.0", port=5000)
