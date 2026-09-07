@@ -74,9 +74,11 @@ _bin_years = []
 # Sorted by ascending solar longitude for a logical legend/line order.
 NORTHERN_SHOWERS = [
     ("Lyrids", 32.4),
+    ("Eta Aquariids", 45.5),
     ("Arietids", 76.0),
     ("Zeta Perseids", 78.0),
     ("Alpha Cepheids", 103.0),
+    ("Southern Delta Aquariids", 126.0),
     ("Perseids", 139.8),
     ("Draconids", 197.0),
     ("Orionids", 208.0),
@@ -136,6 +138,27 @@ def init_top_meteor_records(cur):
             recorded_at TEXT NOT NULL
         )
     """)
+
+
+def normalize_utc_time_precision(cur):
+    """Represent legacy second-only timestamps with explicit zero milliseconds."""
+    cur.execute("""
+        UPDATE automatic_data
+        SET utc_time = utc_time || '.000'
+        WHERE length(utc_time) = 8
+    """)
+    automatic_updated = cur.rowcount
+    cur.execute("""
+        UPDATE top_meteor_records
+        SET utc_time = utc_time || '.000'
+        WHERE length(utc_time) = 8
+    """)
+    top_updated = cur.rowcount
+    if automatic_updated or top_updated:
+        logger.info(
+            "[DB] Normalized timestamp precision: %d events, %d top records.",
+            automatic_updated, top_updated
+        )
 
 
 def calculate_top_meteor_values(row):
@@ -409,6 +432,7 @@ def update_dashboard_state():
         cur = conn.cursor()
 
         init_top_meteor_records(cur)
+        normalize_utc_time_precision(cur)
         rebuild_top_meteor_records(cur)
         conn.commit()
 
@@ -538,7 +562,7 @@ h1 { color:#00ff88; text-align:center; margin-bottom:5px; font-size:2em; }
 .spec-card { background:#151a1f; padding:20px; border-radius:10px; border:1px solid #222; display:block; width:100%; box-sizing:border-box; align-items:stretch; position:relative; }
 .spec-body { display:flex; gap:15px; width:100%; }
 #spectrogram { flex:1; min-width:0; }
-.shower-legend { display:flex; flex-direction:column; gap:2px; padding-top:3px; min-width:120px; font-size:10px; color:#e0e0e0; box-sizing:border-box; line-height:1.2; }
+.shower-legend { display:grid; grid-template-columns:repeat(2, max-content); grid-auto-flow:column; grid-template-rows:repeat(8, auto); column-gap:12px; row-gap:2px; padding-top:3px; min-width:270px; font-size:10px; color:#e0e0e0; box-sizing:border-box; line-height:1.2; }
 .shower-legend .legend-row { display:flex; align-items:center; gap:5px; white-space:nowrap; }
 .shower-legend .legend-swatch { display:inline-block; width:9px; height:2px; flex:0 0 auto; }
 .chart-title { margin:0 0 10px 0; font-size:14px; text-transform:uppercase; letter-spacing:1px; text-align:center; }
@@ -585,6 +609,7 @@ canvas { width:100% !important; height:250px !important; }
     .spec-lon-scale{ font-size:9px; }
     .spec-showers{ font-size:10px; gap:4px 8px; }
     .spec-shower-item{ white-space:normal; }
+    .shower-legend{ grid-template-columns:1fr; grid-template-rows:none; grid-auto-flow:row; min-width:120px; }
 }  
 
 /* Tablets & monitors: lay everything in the viewport so no vertical scrolling is needed */
@@ -911,7 +936,7 @@ function openBinModal(rowIdx, colIdx, year){
                 const tds = [
                     m.id,
                     dateTxt,
-                    (m.time||'').slice(0,12),
+                    m.time || '-',
                     m.lasting_ms !== undefined ? Math.round(m.lasting_ms) : '-',
                     m.freq_shift !== undefined ? m.freq_shift : '-',
                     m.snr !== undefined ? m.snr : '-',
