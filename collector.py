@@ -276,11 +276,6 @@ def main():
                     max_snr_in_event = -999.0
                     dominant_freq_shift = 0
 
-                # ZAKOMENTOVANÉ PRE BEH V SYSTEMD: Quiescent background stream display
-                # print(
-                #     f"[{timestamp_str} UTC] SNR: {current_snr:5.1f} dB |{meter_bar}| Noise: {noise_floor:.1f} dBm Shift: {current_freq_shift:+5d} Hz      ",
-                #     end="\r", flush=True)
-
     except KeyboardInterrupt:
         print("\n\nTerminating DSP engine...", flush=True)
     finally:
