@@ -1,6 +1,6 @@
 # GRAVES Meteor Radar Detector
 
-![DASHBOARD](rpi5_sdr_meteor_radar.jpeg)
+![DASHBOARD](meteor_radar_dashboard.png)
 
 ## Language / Jazyk
 
