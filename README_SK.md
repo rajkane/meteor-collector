@@ -1,125 +1,353 @@
-# GRAVES Radarový Detektor Meteorov - Hlohovec
+# GRAVES – detektor meteorických odrazov
 
-Pasívny prijímač meteorických odrazov signálu GRAVES na frekvencii `143.050 MHz`. Stanica v Hlohovci používa RTL-SDR Blog V4 a 3-prvkovú Yagi anténu s azimútom `260°` a eleváciou `0°`. Systém nič nevysiela.
+![Webový dashboard meteorického radaru](meteor_radar_dashboard.png)
 
-## Prehľad
+Projekt je pasívny prijímací systém na detekciu meteorických odrazov radarového signálu GRAVES na frekvencii **143,050 MHz**. Prijímač sleduje spektrum v okolí signálu, vyhľadáva krátkodobé zvýšenia výkonu a po skončení echa uloží namerané parametre do databázy SQLite. Webový dashboard následne zobrazuje štatistiky, časové grafy, spektrogram podľa slnečnej dĺžky a priebežné rekordy.
 
-- `collector.py` spracúva spektrum z `rtl_power`, deteguje echa a ukladá namerané udalosti do SQLite.
-- `dashboard.py` poskytuje webový dashboard so štatistikami, grafmi, spektrogramom slnečnej dĺžky a rekordmi.
-- `hlohovec.sqlite3` obsahuje namerané udalosti a odvodenú históriu rekordov.
+Systém je iba prijímací – **nič nevysiela**. Je určený na prevádzku na Raspberry Pi alebo inom Linuxovom počítači s kompatibilným RTL-SDR prijímačom.
 
-Dashboard zobrazuje počty udalostí za aktuálnu hodinu, deň a mesiac, posledný meteor, hodinový a denný graf, päťročný spektrogram a dva nezávislé rekordy:
+## Prehľad systému
 
-- **Longest Echo**: filtrovaná udalosť s najdlhším trvaním.
-- **Strongest Echo**: udalosť s najvyšším skóre $S_{event}$ z nameraného SNR a trvania.
+Projekt tvoria dve hlavné aplikácie:
 
-Spektrogram používa biny slnečnej dĺžky `0..359°`; značka `360°` je iba pravý okraj osi. Kliknutie na bin zobrazí jeho meteorové udalosti.
+- **`collector.py`** – spúšťa systémový nástroj `rtl_power`, spracúva jeho spektrálne skeny, odhaduje úroveň šumu, sleduje signál v okolí 143,050 MHz a deteguje meteorické echa. Po skončení udalosti uloží jej parametre do SQLite.
+- **`dashboard.py`** – poskytuje webové rozhranie cez Flask. Načíta údaje z databázy, priebežne aktualizuje štatistiky a pripravuje spektrogram a rekordy.
+
+Oba skripty používajú databázu **`hlohovec.sqlite3`**, ktorú vytvárajú alebo aktualizujú v rovnakom adresári, v akom sa nachádzajú zdrojové súbory. Cesta teda nezávisí od aktuálneho pracovného adresára ani od toho, odkiaľ je spustená systemd služba.
+
+Dashboard zobrazuje najmä:
+
+- počet udalostí za aktuálnu hodinu, deň a mesiac,
+- čas a trvanie posledného zaznamenaného echa,
+- hodinový a denný graf udalostí,
+- päťročný spektrogram podľa slnečnej dĺžky,
+- rekord **Longest Echo** – najdlhšiu udalosť, ktorá prešla filtrom,
+- rekord **Strongest Echo** – udalosť s najvyšším skóre vypočítaným z trvania a SNR.
+
+Spektrogram má 360 binov slnečnej dĺžky v rozsahu 0–359°. Hodnota 360° predstavuje iba pravý okraj osi. Kliknutím na bin sa zobrazia udalosti priradené k danému roku a slnečnej dĺžke.
+
+## Hardvér
+
+Základná zostava pozostáva z počítača Raspberry Pi, RTL-SDR prijímača a antény vhodnej na príjem signálu GRAVES v pásme 143 MHz.
+
+![Raspberry Pi 5 a SDR prijímač](/images/rpi5_sdr_meteor_radar.jpeg)
+
+![Trojprvková Yagi anténa pre príjem meteorických odrazov](/images/yagi_meteor_radar.jpeg)
+
+Konkrétny model prijímača, anténa, jej polarizácia a smerovanie závisia od použitej prijímacej stanice. Dôležité je, aby prijímač a anténna sústava spoľahlivo pokrývali frekvenciu **143,050 MHz**.
 
 ## Požiadavky
 
-- Python `3.8+`
-- RTL-SDR kompatibilný prijímač
-- systémový nástroj `rtl_power` z balíka `rtl-sdr`
+- Raspberry Pi 5 alebo iný Linuxový počítač,
+- Raspberry Pi OS alebo kompatibilná Debian/Ubuntu distribúcia,
+- Python **3.11 alebo novší** (odporúčané; zodpovedá verziám knižníc uvedeným v `requirements.txt`),
+- RTL-SDR kompatibilný USB prijímač,
+- systémový nástroj `rtl_power` z balíka `rtl-sdr`,
+- anténa a koaxiálny prívod vhodné pre prijímané pásmo,
+- sieťové pripojenie na vzdialený prístup k dashboardu; pre vykreslenie grafov potrebuje prehliadač prístup ku knižniciam Chart.js načítavaným z CDN jsDelivr.
+
+## Inštalácia na Raspberry Pi 5
+
+Nasledujúci postup predpokladá Raspberry Pi OS založený na Debiane a bežný používateľský účet. V príklade sa projekt uloží do adresára `~/meteor-collector`.
+
+### 1. Aktualizácia systému a systémové balíky
 
 ```bash
-sudo apt install rtl-sdr
-pip install -r requirements.txt
+sudo apt update
+sudo apt upgrade -y
+sudo apt install -y git python3 python3-venv python3-pip rtl-sdr
 ```
+
+### 2. Stiahnutie projektu
+
+```bash
+git clone https://github.com/rajkane/meteor-collector.git
+cd meteor-collector
+```
+
+### 3. Vytvorenie virtuálneho prostredia a inštalácia Python balíkov
+
+```bash
+python3 --version
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+Virtuálne prostredie zabezpečí, že knižnice projektu budú oddelené od systémového Pythonu. Závislosti sú uvedené v `requirements.txt`; patria medzi ne Flask, APScheduler, NumPy a Astropy.
+
+### 4. Kontrola RTL-SDR prijímača
+
+Pripoj prijímač do USB portu a over, či ho systém rozpozná:
+
+```bash
+rtl_test -t
+```
+
+Test ukonči kombináciou `Ctrl+C`. Ak sa objaví chyba prístupu k zariadeniu, skontroluj pravidlá udev a skupiny oprávnení pre RTL-SDR na svojej distribúcii. Ak systémový nástroj hlási, že zariadenie používa iný ovládač alebo proces, vyrieš tento konflikt pred spustením collectora.
 
 ## Konfigurácia collectora
 
-Hlavné parametre sú v `collector.py`:
+Hlavné parametre príjmu a detekcie sú definované ako konštanty na začiatku súboru `collector.py`:
 
-| Konštanta | Hodnota | Význam |
+| Konštanta | Predvolená hodnota | Význam |
 |---|---:|---|
-| `TUNER_GAIN` | `40.2 dB` | zosilnenie tunera |
-| `THRESHOLD_DB` | `12.0 dB` | detekčný prah nad dynamickým šumom |
-| `TARGET_FREQ_HZ` | `143050000 Hz` | frekvencia GRAVES |
-| `SWEEP_RANGE` | `143.025M:143.075M:20` | rozsah a FFT krok |
-| `WINDOW_BW_HZ` | `3000 Hz` | sledované pásmo okolo signálu |
-| `GUARD_BAND_HZ` | `5000 Hz` | pásmo pre odhad šumu |
-| `MIN_DURATION_MS` | `100 ms` | minimálne trvanie na uloženie |
+| `TUNER_GAIN` | `40.2` | zosilnenie tunera v dB |
+| `THRESHOLD_DB` | `12.0` | detekčný prah SNR nad odhadovanou úrovňou šumu |
+| `TARGET_FREQ_HZ` | `143050000` | cieľová frekvencia 143,050 MHz |
+| `SWEEP_RANGE` | `143.025M:143.075M:20` | rozsah skenovania a frekvenčný krok 20 Hz |
+| `WINDOW_BW_HZ` | `3000` | sledované pásmo široké 3 kHz okolo cieľovej frekvencie |
+| `GUARD_BAND_HZ` | `5000` | pásmo použité na odhad úrovne šumu |
+| `MIN_DURATION_MS` | `100` | minimálne trvanie udalosti uloženej do databázy |
 
-Collector vždy používa databázu `hlohovec.sqlite3` pri skripte, nezávisle od pracovného adresára systemd služby.
+Collector spúšťa `rtl_power` s intervalom `0.2 s`. Detekcia sa začne, keď rozdiel medzi maximom v sledovanom pásme a odhadnutou úrovňou šumu dosiahne aspoň `12 dB`. Udalosť sa uloží až po jej skončení a iba vtedy, ak dosiahne minimálne trvanie `100 ms`.
 
-## Spustenie
+Po skončení udalosti sa ukladajú najmä dátum a čas UTC s presnosťou na milisekundy, trvanie, počet spracovaných skenov, počet lokálnych spektrálnych peakov, Dopplerov frekvenčný posun a maximálne SNR.
+
+## Manuálne spustenie
+
+Na prvé overenie odporúčam spustiť aplikácie v dvoch samostatných termináloch. Najskôr spusti collector:
 
 ```bash
-python collector.py
-python dashboard.py
+cd ~/meteor-collector
+.venv/bin/python collector.py
 ```
 
-Dashboard je dostupný na `http://localhost:5000` a z lokálnej siete na porte `5000`.
+V druhom termináli spusti dashboard:
 
-Collector vytvorí udalosť pri SNR aspoň `12 dB`. Po skončení echa uloží dátum, čas s milisekundami, trvanie, počet FFT skenov a peakov, Dopplerov posun a maximálne SNR. SQLite používa WAL režim, aby dashboard mohol čítať počas zápisov.
+```bash
+cd ~/meteor-collector
+.venv/bin/python dashboard.py
+```
 
-## Význam hodnôt
-
-`Duration`, `SNR` a `Doppler` sú namerané hodnoty. Prefix `~` označuje odhadnuté hodnoty veľkosti, hmotnosti a elektrónovej čiarovej hustoty:
-
-$$S_{event} = T \times 10^{SNR/10}$$
-
-$$q = \frac{4\pi^2DT}{\lambda^2r_e}$$
-
-Vzťah pre $q$ používa overdense trail model, frekvenciu GRAVES a $D=2.0\ \mathrm{m^2/s}$. Hmotnosť a priemer používajú empirické vzťahy `15 mg/s` a $2.5T^{1/3}$ mm. Nie sú to priame merania meteoroidu.
-
-Dashboard filtruje pravdepodobné artefakty: veľmi dlhé echa a dlhé echa s nízkym počtom peakov, veľkým Dopplerovým driftom alebo nízkym pomerom peakov ku skenom.
-
-## API
+Dashboard počúva na `0.0.0.0:5000`, takže je dostupný lokálne aj z iných zariadení v rovnakej sieti:
 
 ```text
-GET /api/data
-GET /api/bin?r=<riadok>&c=<bin>
+http://localhost:5000
+http://IP_ADRESA_RASPBERRY_PI:5000
 ```
 
-`/api/data` vracia štatistiky, rekordy v `top_meteors.longest` a `top_meteors.strongest`, dáta grafov a spektrogram. `/api/bin` vracia úplné detaily meteorov z kliknutého binu.
-
-## Databáza
-
-`automatic_data` obsahuje namerané udalosti: `id`, `utc_date`, `utc_time`, `event_status`, `lasting_ms`, `peaks_count`, `lasting_scans`, `freq_shift` a `max_snr`.
-
-`top_meteor_records` uchováva postupnosť rekordov **Longest Echo**. `strongest_echo_records` má rovnaké stĺpce (`source_event_id`, čas, trvanie, SNR, skóre a odvodené hodnoty) pre **Strongest Echo**. `blocked_events` eviduje vylúčené udalosti s dôvodom a časom; `dashboard_metadata` uchováva verziu modelu rekordov.
-
-## Údržba a testy
-
-Po zmene vzorcov alebo pravidiel hodnotenia prebuduj odvodené histórie rekordov:
+IP adresu Raspberry Pi zistíš napríklad príkazom:
 
 ```bash
-sudo systemctl stop meteor-dashboard
-cd /home/meteor/Desktop/meteor-collector
-.venv/bin/python dashboard.py --rebuild-top-records
-sudo systemctl start meteor-dashboard
+hostname -I
 ```
 
-Tým sa nemažú surové udalosti v `automatic_data`, iba odvodené rekordné tabuľky.
+Backend načíta nové záznamy pri štarte a potom ich kontroluje každých 15 minút – v minútach `00`, `15`, `30` a `45`. Webová stránka obnovuje štatistiky a grafy každých 60 sekúnd; spektrogram obnovuje každých 15 minút.
+
+## Spustenie ako systemd služby
+
+Na trvalú prevádzku Raspberry Pi je vhodné spúšťať collector a dashboard ako samostatné systemd služby. Nasledujúce jednotky predpokladajú, že projekt je v `~/meteor-collector` a služba beží pod bežným používateľským účtom.
+
+V ukážkach nahraď `pi` skutočným používateľským menom Raspberry Pi. Systémový špecifikátor `%h` v systemd predstavuje domovský adresár používateľa uvedeného v položke `User=`.
+
+### 1. Služba collectora
+
+Vytvor súbor:
 
 ```bash
-python -m unittest -v test_dashboard
-python migration_old_data.py input.sqlite3 hlohovec_clean.sqlite3
+sudo nano /etc/systemd/system/meteor-collector.service
 ```
 
-Pri nahradení existujúcej výstupnej databázy migrácie pridaj `--overwrite`.
+Vlož:
 
-Na Raspberry Pi bežia `meteor-collector.service` a `meteor-dashboard.service`:
+```ini
+[Unit]
+Description=GRAVES Meteor Echo Collector
+After=network.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=%h/meteor-collector
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/meteor-collector/.venv/bin/python %h/meteor-collector/collector.py
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Collector pri ukončení zachytáva prerušenie a ukončuje aj podproces `rtl_power`; preto má jednotka nastavený signál `SIGINT`.
+
+### 2. Služba dashboardu
+
+Vytvor druhý súbor:
 
 ```bash
-sudo systemctl restart meteor-collector
-sudo systemctl restart meteor-dashboard
+sudo nano /etc/systemd/system/meteor-dashboard.service
+```
+
+Vlož:
+
+```ini
+[Unit]
+Description=GRAVES Meteor Radar Dashboard
+After=network.target meteor-collector.service
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=%h/meteor-collector
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/meteor-collector/.venv/bin/python %h/meteor-collector/dashboard.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Aj v tomto súbore nahraď `pi` používateľským menom, pod ktorým je projekt nainštalovaný. Tento účet musí mať právo čítať a zapisovať do adresára projektu, pretože oba skripty používajú spoločnú SQLite databázu.
+
+### 3. Aktivácia služieb
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now meteor-collector.service
+sudo systemctl enable --now meteor-dashboard.service
+```
+
+Kontrola stavu:
+
+```bash
+sudo systemctl status meteor-collector
+sudo systemctl status meteor-dashboard
+```
+
+Sledovanie logov:
+
+```bash
 journalctl -u meteor-collector -f
 journalctl -u meteor-dashboard -f
 ```
 
-Logy služieb sú v `journalctl`, nie v priečinku `logs/`.
+Reštart alebo zastavenie:
 
-## Poznámky a limity
+```bash
+sudo systemctl restart meteor-collector
+sudo systemctl restart meteor-dashboard
+sudo systemctl stop meteor-collector
+sudo systemctl stop meteor-dashboard
+```
 
-- Výpočet slnečnej dĺžky používa Astropy. Pri zlyhaní sa zaloguje warning a použije testovaná aproximácia s odchýlkou pod `0.1°` na reprezentatívnych dátumoch.
-- Dashboard drží pre spektrogram v pamäti udalosti približne za posledných šesť rokov; databáza zostáva celá.
-- Dashboard nemá autentifikáciu. Nevystavuj port `5000` priamo do verejného internetu bez reverse proxy a prístupových pravidiel.
-- SQLite databáza, virtuálne prostredie a logy sú ignorované Gitom.
+Logy sa zapisujú do systemd journalu. Projekt nevytvára samostatné aplikačné log súbory v adresári `logs/`.
+
+## Dashboard a API
+
+Dashboard je implementovaný pomocou Flask. Dostupné HTTP endpointy:
+
+```text
+GET /
+GET /api/data
+GET /api/bin?r=<riadok>&c=<bin>
+```
+
+- `/` – webové rozhranie dashboardu.
+- `/api/data` – štatistiky, rekordy, údaje grafov a spektrogram.
+- `/api/bin` – podrobnosti udalostí patriacich do vybraného binu spektrogramu. Parametre `r` a `c` označujú index riadka a binu; neplatné hodnoty vracajú HTTP `400`.
+
+Dashboard používa Flask vstavaný webový server (`app.run`) na porte `5000`. Nemá vlastnú autentifikáciu. Je určený na použitie v dôveryhodnej lokálnej sieti; **nevystavuj port 5000 priamo do verejného internetu**. Na verejné sprístupnenie je potrebné samostatne nakonfigurovať vhodný produkčný WSGI server, HTTPS, reverznú proxy a prístupové pravidlá. Tieto prvky nie sú súčasťou aktuálneho projektu.
+
+Grafy v prehliadači využívajú JavaScript knižnice načítavané z CDN jsDelivr, preto musí mať klientsky prehliadač pri načítaní dashboardu prístup k týmto zdrojom.
+
+## Databáza a spracovanie udalostí
+
+Databáza `hlohovec.sqlite3` sa nachádza vedľa skriptov. Collector vytvára a zapisuje tabuľku `automatic_data`; dashboard v nej číta namerané udalosti a spravuje odvodené tabuľky rekordov a metadát.
+
+Medzi hlavné tabuľky patria:
+
+- `automatic_data` – namerané udalosti vrátane UTC dátumu a času, trvania, počtu peakov a skenov, Dopplerovho posunu, maximálneho SNR a odvodeného LOS údaja,
+- `top_meteor_records` – postupnosť rekordov **Longest Echo**,
+- `strongest_echo_records` – postupnosť rekordov **Strongest Echo**,
+- `blocked_events` – udalosti vylúčené z vyhodnocovania spolu s dôvodom,
+- `dashboard_metadata` – metadáta, okrem iného verzia modelu rekordov.
+
+Collector používa SQLite režim WAL, aby dashboard mohol databázu čítať aj počas zápisu nových udalostí.
+
+### Filtrovanie udalostí
+
+Dashboard vyhodnocuje udalosti so stavom `Fall`. Vylučuje neplatné alebo podozrivé záznamy vrátane udalostí s nulovým alebo záporným trvaním, udalostí s trvaním **50 sekúnd a viac** a niektorých dlhých udalostí s nedostatočným počtom spektrálnych peakov vzhľadom na počet skenov. Dopplerom odvodená hodnota `LOS_speed` sa nepoužíva ako pevný limit na rozhodovanie, či ide o meteor.
+
+### Význam meraných a odvodených hodnôt
+
+- **Duration** – trvanie detegovaného echa.
+- **SNR** – maximálny pomer signálu k odhadovanej úrovni šumu počas udalosti.
+- **Doppler** – frekvenčný posun dominantného spektrálneho peaku voči 143,050 MHz.
+- **LOS speed** – hodnota vypočítaná z Dopplerovho posunu; nejde o priame meranie rýchlosti meteoroidu ani o meranie atmosférického vetra.
+- Hodnoty veľkosti, hmotnosti a elektrónovej čiarovej hustoty označené `~` sú modelové odhady, nie priame merania meteoroidu.
+
+Skóre pre rekord **Strongest Echo** je:
+
+\[
+S_{event} = T \times 10^{SNR/10}
+\]
+
+kde `T` je trvanie udalosti v sekundách. Odhad elektrónovej čiarovej hustoty používa vzťah:
+
+\[
+q = \frac{4\pi^2DT}{\lambda^2r_e}
+\]
+
+V implementácii sa používa difúzny koeficient `D = 2.0 m²/s` a vlnová dĺžka odvodená od frekvencie GRAVES. Odhady hmotnosti a priemeru používajú empirické vzťahy `15 mg/s` a `2.5 × T^(1/3) mm`. Tieto veličiny treba interpretovať ako orientačné modelové odhady.
+
+## Údržba
+
+### Prebudovanie histórie rekordov
+
+Ak sa zmenia vzorce alebo pravidlá hodnotenia, môžeš znovu vytvoriť odvodené histórie rekordov. Najskôr zastav dashboard, aby počas operácie nečítal databázu:
+
+```bash
+sudo systemctl stop meteor-dashboard
+cd ~/meteor-collector
+.venv/bin/python dashboard.py --rebuild-top-records
+sudo systemctl start meteor-dashboard
+```
+
+Operácia obnoví tabuľky rekordov. Nemaže surové udalosti v `automatic_data`.
+
+### Migrácia staršej databázy
+
+Skript `migration_old_data.py` vytvorí novú databázu obsahujúcu iba záznamy so stavom `Fall`:
+
+```bash
+cd ~/meteor-collector
+.venv/bin/python migration_old_data.py input.sqlite3 hlohovec_clean.sqlite3
+```
+
+Ak cieľový súbor už existuje a zámerne ho chceš nahradiť, pridaj `--overwrite`:
+
+```bash
+.venv/bin/python migration_old_data.py input.sqlite3 hlohovec_clean.sqlite3 --overwrite
+```
+
+### Testy
+
+Jednotkové testy dashboardu spustíš príkazom:
+
+```bash
+cd ~/meteor-collector
+.venv/bin/python -m unittest -v test_dashboard
+```
+
+Testy overujú výpočet vybraných odvodených hodnôt, filtrovanie podozrivých udalostí, aproximáciu slnečnej dĺžky a nezávislé radenie dvoch kategórií rekordov.
+
+## Poznámky a obmedzenia
+
+- Spektrogram zobrazuje päť posledných rokov s dátami; dashboard si na jeho výpočet drží v pamäti približne šesť rokov udalostí. Databáza sa týmto limitom nemaže ani neskracuje.
+- Slnečná dĺžka sa počíta pomocou Astropy. Pri chybe výpočtu sa použije záložná aproximácia a do logu sa zapíše upozornenie.
+- Dashboard nemá autentifikáciu a používa vstavaný Flask server. Bez ďalšej konfigurácie ho nevystavuj priamo na internet.
+- SQLite databáza, virtuálne prostredie a logy sú v `.gitignore`; pri zálohovaní alebo prenose databázy s tým počítaj.
 
 ## Licencia
 
-Tento projekt je licencovaný pod **GNU Affero General Public License v3.0 alebo novšej** (`AGPL-3.0-or-later`). Plné znenie je v súbore [LICENSE](LICENSE).
+Projekt je licencovaný pod **GNU Affero General Public License v3.0 alebo novšou** (`AGPL-3.0-or-later`). Úplné znenie licencie je v súbore `LICENSE` v zdrojovom repozitári.
 
-Môžeš kód používať, upravovať a šíriť podľa podmienok AGPL. Ak upravenú verziu dashboardu sprístupníš používateľom cez sieť, musíš im sprístupniť aj zodpovedajúci zdrojový kód tejto verzie.
+Kód môžeš používať, upravovať a šíriť v súlade s podmienkami AGPL. Ak upravenú verziu dashboardu sprístupníš používateľom cez sieť, licencia vyžaduje sprístupniť im aj zodpovedajúci zdrojový kód tejto verzie.
+
+## Zdrojový kód
+
+[GitHub – rajkane/meteor-collector](https://github.com/rajkane/meteor-collector)
