@@ -30,9 +30,9 @@ Spektrogram má 360 binov slnečnej dĺžky v rozsahu 0–359°. Hodnota 360° p
 
 Základná zostava pozostáva z počítača Raspberry Pi, RTL-SDR prijímača a antény vhodnej na príjem signálu GRAVES v pásme 143 MHz.
 
-![Raspberry Pi 5 a SDR prijímač](/images/rpi5_sdr_meteor_radar.jpeg)
+![Raspberry Pi 5 a SDR prijímač](rpi5_sdr_meteor_radar.jpeg)
 
-![Trojprvková Yagi anténa pre príjem meteorických odrazov](/images/yagi_meteor_radar.jpeg)
+![Trojprvková Yagi anténa pre príjem meteorických odrazov](yagi_meteor_radar.jpeg)
 
 Konkrétny model prijímača, anténa, jej polarizácia a smerovanie závisia od použitej prijímacej stanice. Dôležité je, aby prijímač a anténna sústava spoľahlivo pokrývali frekvenciu **143,050 MHz**.
 
@@ -347,7 +347,3 @@ Testy overujú výpočet vybraných odvodených hodnôt, filtrovanie podozrivýc
 Projekt je licencovaný pod **GNU Affero General Public License v3.0 alebo novšou** (`AGPL-3.0-or-later`). Úplné znenie licencie je v súbore `LICENSE` v zdrojovom repozitári.
 
 Kód môžeš používať, upravovať a šíriť v súlade s podmienkami AGPL. Ak upravenú verziu dashboardu sprístupníš používateľom cez sieť, licencia vyžaduje sprístupniť im aj zodpovedajúci zdrojový kód tejto verzie.
-
-## Zdrojový kód
-
-[GitHub – rajkane/meteor-collector](https://github.com/rajkane/meteor-collector)
