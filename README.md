@@ -1,4 +1,4 @@
-# Meteor Radar
+# GRAVES Meteor Radar Detector
 
 ## Language / Jazyk
 
