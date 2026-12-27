@@ -17,8 +17,8 @@ type = "Yagi"
 elements = 3
 azimuth_deg = 260.0
 elevation_deg = 0.0
+polarization = "horizontal"
 # Optional properties can be added when measured/confirmed:
-# polarization = "horizontal"
 # height_agl_m = 0.0
 # gain_dbi = 0.0
 
@@ -72,3 +72,26 @@ show_coordinates = false
 refresh_minutes_utc = [1, 16, 31, 46]
 refresh_retry_count = 3
 refresh_retry_delay_seconds = 10
+
+[showers]
+# Display reference markers in the solar-longitude spectrogram.
+# These are visual activity-maximum markers, not shower-attribution results.
+enabled = true
+items = [
+    { code = "LYR", name = "April Lyrids", solar_longitude = 32.4 },
+    { code = "ETA", name = "Eta Aquariids", solar_longitude = 45.5 },
+    { code = "ARI", name = "Daytime Arietids", solar_longitude = 77.6 },
+    { code = "ZPE", name = "Daytime Zeta Perseids", solar_longitude = 78.0 },
+    { code = "BTA", name = "Daytime Beta Taurids", solar_longitude = 102.7 },
+    { code = "SDA", name = "Southern Delta Aquariids", solar_longitude = 127.2 },
+    { code = "CAP", name = "Alpha Capricornids", solar_longitude = 128.9 },
+    { code = "PER", name = "Perseids", solar_longitude = 139.7 },
+    { code = "DRA", name = "October Draconids", solar_longitude = 195.5 },
+    { code = "ORI", name = "Orionids", solar_longitude = 208.4 },
+    { code = "STA", name = "Southern Taurids", solar_longitude = 217.3 },
+    { code = "NTA", name = "Northern Taurids", solar_longitude = 226.2 },
+    { code = "LEO", name = "Leonids", solar_longitude = 235.3 },
+    { code = "GEM", name = "Geminids", solar_longitude = 262.1 },
+    { code = "URS", name = "Ursids", solar_longitude = 270.5 },
+    { code = "QUA", name = "Quadrantids", solar_longitude = 283.2 },
+]
