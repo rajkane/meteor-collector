@@ -32,9 +32,9 @@ The vertical axis uses **solar years**, not calendar years. A solar year runs fr
 
 The basic setup consists of a Raspberry Pi or another computer, an RTL-SDR receiver, and an antenna suitable for receiving the GRAVES signal in the 143 MHz band.
 
-![Raspberry Pi 5 and SDR receiver](/images/rpi5_sdr_meteor_radar.jpeg)
+![Raspberry Pi 5 and SDR receiver](/rpi5_sdr_meteor_radar.jpeg)
 
-![Three-element Yagi antenna for meteor echo reception](/images/yagi_meteor_radar.jpeg)
+![Three-element Yagi antenna for meteor echo reception](/yagi_meteor_radar.jpeg)
 
 The specific receiver model, antenna, polarization, and pointing direction depend on the receiving station. The important requirement is that the receiver and antenna system reliably cover **143.050 MHz**.
 
