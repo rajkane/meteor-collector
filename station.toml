@@ -1,0 +1,74 @@
+# Configuration for the Hlohovec meteor radar station.
+# This file is stored in the project root and is shared by collector.py
+# and dashboard.py. All angles are in degrees; coordinates use WGS84.
+
+[station]
+id = "hlohovec-01"
+name = "Hlohovec"
+country = "Slovakia"
+latitude_deg = 48.429000
+longitude_deg = 17.800000
+# These are the Hlohovec coordinates previously supplied for this station.
+# For precision geolocation, replace them with a GNSS/GIS reading at the antenna itself.
+coordinate_reference = "WGS84"
+
+[antenna]
+type = "Yagi"
+elements = 3
+azimuth_deg = 260.0
+elevation_deg = 0.0
+# Optional properties can be added when measured/confirmed:
+# polarization = "horizontal"
+# height_agl_m = 0.0
+# gain_dbi = 0.0
+
+[receiver]
+manufacturer = "RTL-SDR Blog"
+model = "V4"
+display_name = "RTL-SDR Blog V4"
+serial_number = ""
+tuner_gain_db = 40.2
+frequency_correction_ppm = 0.0
+
+[radar]
+name = "GRAVES"
+frequency_hz = 143050000
+
+[acquisition]
+center_frequency_hz = 143300000
+sample_rate_hz = 2400000
+rtl_block_bytes = 4096
+capture_queue_blocks = 512
+fft_size = 122880
+fft_hop_samples = 122880
+
+[detector]
+threshold_db = 12.0
+window_bandwidth_hz = 3000
+guard_bandwidth_hz = 5000
+minimum_duration_ms = 100
+maximum_duration_ms = 50000
+
+[time]
+reference = "UTC"
+synchronization = "systemd-timesyncd"
+ntp_monitor_interval_seconds = 30.0
+
+[database]
+filename = "hlohovec.sqlite3"
+
+[processing]
+non_meteor_low_peak_ratio = 0.20
+spectrogram_years = 5
+solar_longitude_bins = 360
+trail_diffusion_coefficient_m2_s = 2.0
+
+[dashboard]
+title_prefix = "Meteor Radar"
+show_antenna_information = true
+show_receiver_information = true
+show_radar_information = true
+show_coordinates = false
+refresh_minutes_utc = [1, 16, 31, 46]
+refresh_retry_count = 3
+refresh_retry_delay_seconds = 10
