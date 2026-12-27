@@ -5,21 +5,45 @@ import calendar
 import argparse
 import math
 import logging
+import json
 import threading
 import copy
 from functools import lru_cache
 from logging import StreamHandler
 from collections import defaultdict
 
-from flask import Flask, render_template_string, jsonify, request
+from flask import Flask, render_template_string, jsonify, request, Response, stream_with_context
 from astropy.time import Time
 from astropy.coordinates import GeocentricTrueEcliptic, get_sun
 from apscheduler.schedulers.background import BackgroundScheduler
 
+from station_config import load_station_config, build_dashboard_identity
+
 app = Flask(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "hlohovec.sqlite3")
+STATION_CONFIG = load_station_config(os.path.join(BASE_DIR, "station.toml"))
+STATION = STATION_CONFIG["station"]
+ANTENNA = STATION_CONFIG["antenna"]
+RECEIVER = STATION_CONFIG["receiver"]
+RADAR = STATION_CONFIG["radar"]
+DETECTOR = STATION_CONFIG["detector"]
+PROCESSING = STATION_CONFIG["processing"]
+DASHBOARD_CONFIG = STATION_CONFIG["dashboard"]
+DB_PATH = os.path.join(BASE_DIR, STATION_CONFIG["database"]["filename"])
+
+LEGACY_BLOCKED_EVENT_IDS = {534}
+MAX_CAPTURE_MS = int(DETECTOR["maximum_duration_ms"])
+NON_METEOR_LOW_PEAK_RATIO = float(PROCESSING["non_meteor_low_peak_ratio"])
+SPECTROGRAM_YEARS = int(PROCESSING["spectrogram_years"])
+SOLAR_LONGITUDE_BINS = int(PROCESSING["solar_longitude_bins"])
+MEMORY_RETENTION_DAYS = (SPECTROGRAM_YEARS + 1) * 366
+GRAVES_FREQUENCY_HZ = int(RADAR["frequency_hz"])
+SPEED_OF_LIGHT_M_S = 299_792_458
+ELECTRON_CLASSICAL_RADIUS_M = 2.817_940_3262e-15
+TRAIL_DIFFUSION_COEFFICIENT_M2_S = float(PROCESSING["trail_diffusion_coefficient_m2_s"])
+TOP_RECORD_MODEL_VERSION = "7"
+_solar_longitude_fallback_warned = False
 
 logger = logging.getLogger("meteor_dashboard")
 if not logger.handlers:
@@ -31,46 +55,32 @@ if not logger.handlers:
 
 # Public API state. Updates are assembled locally and published under state_lock.
 state = {
-    "stats": {"last_hour": 0, "today": 0, "month": 0, "last_time": "-", "last_dur": "-"},
+    "meta": {"revision": 0, "last_updated_utc": None},
+    "stats": {"this_hour": 0, "today": 0, "month": 0, "last_time": "-", "last_dur": "-"},
     "top_meteors": {"longest": {}, "strongest": {}},
     "charts": {
         "h24": {"labels": [f"{hour:02d}" for hour in range(24)], "data": [0] * 24},
         "month": {"labels": [f"{day:02d}" for day in range(1, 31)], "data": [0] * 30},
     },
     "spectrogram_data": {
-        "matrix": [[None] * 360 for _ in range(5)],
-        "counts": [[0] * 360 for _ in range(5)],
+        "matrix": [[None] * PROCESSING["solar_longitude_bins"] for _ in range(PROCESSING["spectrogram_years"])],
+        "counts": [[0] * PROCESSING["solar_longitude_bins"] for _ in range(PROCESSING["spectrogram_years"])],
         "years": [],
         "showers": [],
     },
 }
 state_lock = threading.RLock()
+state_changed = threading.Condition(state_lock)
 
 # In-memory event cache, always kept in ascending database ID order.
 memory_rows = []
 last_processed_id = 0
 last_memory_cutoff_date = None
 spectrogram_initialized = False
-_bin_details = [[None] * 360 for _ in range(5)]
+_bin_details = [[None] * SOLAR_LONGITUDE_BINS for _ in range(SPECTROGRAM_YEARS)]
 _bin_years = []
 bin_details_lock = threading.RLock()
 scheduler = None
-
-LEGACY_BLOCKED_EVENT_IDS = {534}
-MAX_CAPTURE_MS = 50_000
-NON_METEOR_LOW_PEAK_RATIO = 0.20
-SPECTROGRAM_YEARS = 5
-SOLAR_LONGITUDE_BINS = 360
-MEMORY_RETENTION_DAYS = (SPECTROGRAM_YEARS + 1) * 366
-GRAVES_FREQUENCY_HZ = 143_050_000
-SPEED_OF_LIGHT_M_S = 299_792_458
-ELECTRON_CLASSICAL_RADIUS_M = 2.817_940_3262e-15
-TRAIL_DIFFUSION_COEFFICIENT_M2_S = 2.0
-TOP_RECORD_MODEL_VERSION = "7"
-LOS_SPEED_MIGRATION_VERSION = "1"
-RADIAL_WIND_MIGRATION_VERSION = "1"
-TIMESTAMP_MIGRATION_VERSION = "1"
-_solar_longitude_fallback_warned = False
 
 NORTHERN_SHOWERS = [
     ("Lyrids", 32.4),
@@ -124,26 +134,6 @@ def _set_metadata(cur, key, value):
     )
 
 
-def recalculate_los_speed(cur):
-    """Recalculate legacy Doppler-derived LOS speed; run only as a versioned migration."""
-    columns = _table_columns(cur, "automatic_data")
-    if "LOS_speed" not in columns:
-        cur.execute("ALTER TABLE automatic_data ADD COLUMN LOS_speed REAL")
-    if "freq_shift" not in columns:
-        logger.warning("[DB] Cannot migrate LOS_speed: automatic_data.freq_shift is missing.")
-        return 0
-
-    cur.execute(
-        """UPDATE automatic_data
-           SET LOS_speed = ROUND(
-               CAST(freq_shift AS REAL) * ? / (2.0 * ? * 1000.0), 3
-           )
-           WHERE freq_shift IS NOT NULL""",
-        (SPEED_OF_LIGHT_M_S, GRAVES_FREQUENCY_HZ),
-    )
-    return cur.rowcount
-
-
 def _row_value(row, key, default=0):
     try:
         value = row[key]
@@ -161,14 +151,6 @@ def is_probable_meteor_row(row):
     except (TypeError, ValueError, OverflowError):
         return False
 
-    speed = _row_value(row, "LOS_speed", None)
-    if speed is not None:
-        try:
-            speed = abs(float(speed))
-            if not math.isfinite(speed):
-                speed = None
-        except (TypeError, ValueError, OverflowError):
-            speed = None
 
     peak_ratio = peaks_count / lasting_scans if lasting_scans > 0 else 0.0
     if lasting_ms <= 0 or lasting_ms >= MAX_CAPTURE_MS:
@@ -276,6 +258,7 @@ def migrate_database(cur):
         ("lasting_scans", "INTEGER NOT NULL DEFAULT 0"),
         ("peaks_count", "INTEGER NOT NULL DEFAULT 0"),
         ("max_snr", "REAL"),
+        ("freq_shift_hz", "REAL"),
         ("LOS_speed", "REAL"),
         ("radial_wind_ms", "REAL"),
     ):
@@ -283,36 +266,6 @@ def migrate_database(cur):
 
     init_top_meteor_records(cur)
 
-    if _get_metadata(cur, "los_speed_migration_version") != LOS_SPEED_MIGRATION_VERSION:
-        updated = recalculate_los_speed(cur)
-        _set_metadata(cur, "los_speed_migration_version", LOS_SPEED_MIGRATION_VERSION)
-        logger.info("[DB] One-time LOS_speed migration updated %d rows.", updated)
-
-    if _get_metadata(cur, "radial_wind_migration_version") != RADIAL_WIND_MIGRATION_VERSION:
-        cur.execute(
-            """UPDATE automatic_data
-               SET radial_wind_ms = ROUND(
-                   CAST(freq_shift AS REAL) * ? / (2.0 * ?), 2
-               )
-               WHERE freq_shift IS NOT NULL AND radial_wind_ms IS NULL""",
-            (SPEED_OF_LIGHT_M_S, GRAVES_FREQUENCY_HZ),
-        )
-        backfilled = cur.rowcount
-        for table_name in ("top_meteor_records", "strongest_echo_records"):
-            cur.execute(
-                f"""UPDATE {table_name}
-                    SET radial_wind_ms = (
-                        SELECT a.radial_wind_ms FROM automatic_data AS a
-                        WHERE a.id = {table_name}.source_event_id
-                    )
-                    WHERE radial_wind_ms IS NULL"""
-            )
-        _set_metadata(cur, "radial_wind_migration_version", RADIAL_WIND_MIGRATION_VERSION)
-        logger.info("[DB] One-time radial_wind_ms migration backfilled %d source events.", backfilled)
-
-    if _get_metadata(cur, "timestamp_precision_migration_version") != TIMESTAMP_MIGRATION_VERSION:
-        normalize_utc_time_precision(cur)
-        _set_metadata(cur, "timestamp_precision_migration_version", TIMESTAMP_MIGRATION_VERSION)
 
 
 def get_blocked_event_ids(cur):
@@ -362,8 +315,8 @@ def insert_meteor_record(cur, table_name, row, values):
             int(row["id"]), row["utc_date"], row["utc_time"], values["lasting_ms"],
             values["max_snr"], values["event_score"], values["size_mm"],
             values["weight_mg"], values["q_el_per_m"],
-            _row_value(row, "LOS_speed", None),
-            _row_value(row, "radial_wind_ms", None),
+            None,  # Legacy monostatic LOS estimate intentionally not produced.
+            None,  # Legacy wind-named estimate intentionally not produced.
             int(_row_value(row, "peaks_count", 0)), recorded_at,
         ),
     )
@@ -376,7 +329,7 @@ def rebuild_top_meteor_records(cur):
     read_cur = cur.connection.cursor()
     read_cur.execute(
         """SELECT id, utc_date, utc_time, lasting_ms, max_snr, peaks_count,
-                  lasting_scans, freq_shift, LOS_speed, radial_wind_ms
+                  lasting_scans, freq_shift, freq_shift_hz
            FROM automatic_data
            WHERE event_status = 'Fall' AND lasting_ms < ?
            ORDER BY id ASC""",
@@ -469,9 +422,6 @@ def get_current_top_meteor(cur, table_name):
         "size": round(row["size_mm"], 2),
         "weight": round(row["weight_mg"], 2),
         "q": f"{row['q_el_per_m']:.2e}",
-        "LOS_speed": round(float(row["LOS_speed"]), 3) if row["LOS_speed"] is not None else None,
-        "radial_wind_ms": round(float(row["radial_wind_ms"]), 2)
-        if row["radial_wind_ms"] is not None else None,
         "peaks": int(row["peaks_count"]) if row["peaks_count"] is not None else 0,
         "date": row["utc_date"],
         "time": row["utc_time"],
@@ -624,8 +574,7 @@ def calculate_fft_and_spectrogram(rows_fall):
                 "lasting_ms": float(row["lasting_ms"]),
                 "peaks_count": row["peaks_count"],
                 "freq_shift": row["freq_shift"],
-                "LOS_speed": row["LOS_speed"],
-                "radial_wind_ms": row["radial_wind_ms"],
+                "freq_shift_hz": row["freq_shift_hz"],
                 "snr": row["max_snr"],
             })
 
@@ -709,7 +658,7 @@ def _calculate_dashboard_summaries(rows, now):
     last_day = calendar.monthrange(now.year, now.month)[1]
     return {
         "stats": {
-            "last_hour": current_hour_count,
+            "this_hour": current_hour_count,
             "today": today_count,
             "month": month_count,
             "last_time": rows[-1]["utc_time"] if rows else "-",
@@ -732,7 +681,7 @@ def update_dashboard_state():
     logger.info("[CRON] Checking and loading latest records from SQLite...")
     if not os.path.exists(DB_PATH):
         logger.warning("Database %s does not exist.", DB_PATH)
-        return
+        return False
 
     connection = None
     try:
@@ -750,7 +699,7 @@ def update_dashboard_state():
 
         selected_columns = (
             "id, utc_date, utc_time, lasting_ms, peaks_count, lasting_scans, "
-            "freq_shift, max_snr, LOS_speed, radial_wind_ms"
+            "freq_shift, max_snr, freq_shift_hz"
         )
         read_cur = connection.cursor()
         read_cur.execute(
@@ -817,21 +766,45 @@ def update_dashboard_state():
 
         now = datetime.datetime.now(datetime.timezone.utc)
         summaries = _calculate_dashboard_summaries(memory_rows, now)
-        with state_lock:
+        updated_at_utc = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+        with state_changed:
             state["stats"] = summaries["stats"]
             state["top_meteors"] = top_data
             state["charts"]["h24"] = summaries["h24"]
             state["charts"]["month"] = summaries["month"]
+            state["meta"]["revision"] = int(state["meta"].get("revision", 0)) + 1
+            state["meta"]["last_updated_utc"] = updated_at_utc
+            state_changed.notify_all()
 
         logger.info(
             "[CRON] Dashboard state updated. Cached events: %d; last DB ID: %d.",
             len(memory_rows), last_processed_id,
         )
+        return True
     except Exception:
         logger.exception("Dashboard state update failed")
+        return False
     finally:
         if connection is not None:
             connection.close()
+
+
+def scheduled_refresh_with_retry():
+    """Retry a failed quarter-hour refresh before waiting for the next cycle."""
+    for attempt in range(int(DASHBOARD_CONFIG["refresh_retry_count"])):
+        if update_dashboard_state():
+            return
+        if attempt < int(DASHBOARD_CONFIG["refresh_retry_count"]) - 1:
+            delay_seconds = int(DASHBOARD_CONFIG["refresh_retry_delay_seconds"])
+            logger.warning(
+                "[CRON] Dashboard refresh attempt %d failed; retrying in %d seconds.",
+                attempt + 1, delay_seconds,
+            )
+            threading.Event().wait(delay_seconds)
+    logger.error(
+        "[CRON] Dashboard refresh failed after %d attempts; clients keep the last valid snapshot.",
+        int(DASHBOARD_CONFIG["refresh_retry_count"]),
+    )
 
 
 def start_scheduler():
@@ -840,9 +813,9 @@ def start_scheduler():
         return scheduler
     scheduler = BackgroundScheduler(timezone="UTC")
     scheduler.add_job(
-        update_dashboard_state,
+        scheduled_refresh_with_retry,
         trigger="cron",
-        minute="0,15,30,45",
+        minute=",".join(str(value) for value in DASHBOARD_CONFIG["refresh_minutes_utc"]),
         id="dashboard_refresh",
         max_instances=1,
         coalesce=True,
@@ -859,6 +832,33 @@ def api():
         snapshot = copy.deepcopy(state)
     response = jsonify(snapshot)
     response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/updates")
+def api_updates():
+    """Push a small notification only after the backend has published a new snapshot."""
+    def event_stream():
+        last_revision = None
+        while True:
+            with state_changed:
+                state_changed.wait_for(
+                    lambda: state["meta"]["revision"] != last_revision,
+                    timeout=20.0,
+                )
+                revision = int(state["meta"]["revision"])
+                updated_at = state["meta"]["last_updated_utc"]
+            if revision != last_revision:
+                payload = json.dumps({"revision": revision, "last_updated_utc": updated_at})
+                yield f"event: dashboard-update\ndata: {payload}\n\n"
+                last_revision = revision
+            else:
+                yield ": keep-alive\n\n"
+
+    response = Response(stream_with_context(event_stream()), mimetype="text/event-stream")
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["X-Accel-Buffering"] = "no"
+    response.headers["Connection"] = "keep-alive"
     return response
 
 
@@ -887,12 +887,13 @@ def api_bin():
 
 @app.route("/")
 def index():
+    station_title, station_subtitle = build_dashboard_identity(STATION_CONFIG)
     return render_template_string("""
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>Meteor Radar Dashboard</title>
+<title>{{ station_title }} Dashboard</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chartjs-chart-matrix"></script>
 <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation"></script>
@@ -1057,8 +1058,8 @@ html:fullscreen body {
 </head>
 <body>
 
-<h1>Meteor Radar Hlohovec</h1>
-<div class="station-info">Antenna: 3-element Yagi | Azimuth: 260° | Elevation: 0° | RTL-SDR Blog V4 | GRAVES 143.050 MHz</div>
+<h1>{{ station_title }}</h1>
+<div class="station-info">{{ station_subtitle }}</div>
 <button id="fullscreen-btn" type="button"
         onclick="toggleDashboardFullscreen()"
         aria-label="Celá obrazovka" title="Celá obrazovka">
@@ -1068,7 +1069,7 @@ html:fullscreen body {
 </button>
 
 <div class="grid">
-<div class="card">Last Hour<div class="big" id="last_hour_val">-</div></div>
+<div class="card">This Hour<div class="big" id="last_hour_val">-</div></div>
 <div class="card">Today<div class="big" id="today_val">-</div></div>
 <div class="card">This Month<div class="big" id="month_val">-</div></div>
 <div class="card">Last Meteor<div id="last_val">-</div></div>
@@ -1084,8 +1085,6 @@ html:fullscreen body {
         <div class="top-item"><label>Size</label><span id="longest_size">~ -</span><span class="unit">mm</span></div>
         <div class="top-item"><label>Weight</label><span id="longest_weight">~ -</span><span class="unit">mg</span></div>
         <div class="top-item"><label>q (Density)</label><span id="longest_q">~ -</span><span class="unit">el/m</span></div>
-        <div class="top-item"><label>Radial Wind</label><span id="longest_radial_wind_ms">~ -</span><span class="unit">m/s</span></div>
-        <div class="top-item"><label>LOS Speed</label><span id="longest_LOS_speed">~ -</span><span class="unit">km/s</span></div>
         <div class="top-item"><label>Peaks</label><span id="longest_peaks">-</span></div>
     </div>
     <div style="text-align:center; margin-top:15px; font-size:12px; color:#555;" id="longest_date_info"></div>
@@ -1099,8 +1098,6 @@ html:fullscreen body {
         <div class="top-item"><label>Size</label><span id="strongest_size">~ -</span><span class="unit">mm</span></div>
         <div class="top-item"><label>Weight</label><span id="strongest_weight">~ -</span><span class="unit">mg</span></div>
         <div class="top-item"><label>q (Density)</label><span id="strongest_q">~ -</span><span class="unit">el/m</span></div>
-        <div class="top-item"><label>Radial Wind</label><span id="strongest_radial_wind_ms">~ -</span><span class="unit">m/s</span></div>
-        <div class="top-item"><label>LOS Speed</label><span id="strongest_LOS_speed">~ -</span><span class="unit">km/s</span></div>
         <div class="top-item"><label>Peaks</label><span id="strongest_peaks">-</span></div>
     </div>
     <div style="text-align:center; margin-top:15px; font-size:12px; color:#555;" id="strongest_date_info"></div>
@@ -1139,7 +1136,7 @@ html:fullscreen body {
                 <thead>
                     <tr>
                         <th>ID</th><th>Date (UTC)</th><th>Time</th><th>Dur. (ms)</th>
-                        <th>Dopp. (Hz)</th><th>Radial Wind (m/s)</th><th>LOS Speed (km/s)</th><th>SNR (dB)</th><th>Peaks</th>
+                        <th>Doppler (Hz)</th><th>SNR (dB)</th><th>Peaks</th>
                     </tr>
                 </thead>
                 <tbody></tbody>
@@ -1209,7 +1206,7 @@ document.addEventListener('webkitfullscreenchange', () => {
 });
 
 let charts = {};
-const SOLAR_LONGITUDE_BIN_COUNT = 360;
+const SOLAR_LONGITUDE_BIN_COUNT = {{ solar_longitude_bins }};
 
 // Convert the real DOM pointer position to Chart.js logical canvas pixels.
 // Do not trust MouseEvent.x/y here: on a native DOM event those are viewport
@@ -1253,7 +1250,7 @@ function getSpectrogramEventPosition(event, chart) {
 }
 
 // Resolve the grid cell directly from the plot-area fractions. The matrix
-// rectangles are laid out as exactly 360 equal columns and rowCount equal rows;
+// rectangles are laid out as equal solar-longitude columns and rowCount equal rows;
 // using those same fractions avoids any separate scale-offset or tick rounding.
 // Hover and click share this mapping, including empty bins.
 function getSpectrogramCellAt(chart, canvasX, canvasY) {
@@ -1515,7 +1512,7 @@ function renderSpectrogram(specObject) {
                     ticks: {
                         color: '#888',
                         stepSize: 30,
-                        callback: (value) => value === 360 ? '360°' : value + '°'
+                        callback: (value) => value === SOLAR_LONGITUDE_BIN_COUNT ? SOLAR_LONGITUDE_BIN_COUNT + '°' : value + '°'
                     },
                     grid: { color: '#222' }
                 },
@@ -1622,13 +1619,9 @@ function openBinModal(rowIdx, colIdx, year){
                     dateTxt,
                     m.time || '-',
                     m.lasting_ms !== undefined ? Math.round(m.lasting_ms) : '-',
-                    m.freq_shift !== undefined ? m.freq_shift : '-',
-                    m.radial_wind_ms !== undefined && m.radial_wind_ms !== null
-                        ? Number(m.radial_wind_ms).toFixed(2)
-                        : '-',
-                    m.LOS_speed !== undefined && m.LOS_speed !== null
-                        ? Number(m.LOS_speed).toFixed(3)
-                        : '-',
+                    m.freq_shift_hz !== undefined && m.freq_shift_hz !== null
+                        ? Number(m.freq_shift_hz).toFixed(2)
+                        : (m.freq_shift !== undefined ? m.freq_shift : '-'),
                     m.snr !== undefined ? m.snr : '-',
                     m.peaks_count !== undefined ? m.peaks_count : '-'
                 ];
@@ -1648,7 +1641,12 @@ function closeBinModal(){
     document.getElementById('binModal').style.display = 'none';
 }
 
+// The backend publishes a new revision only after its UTC quarter-hour job
+// has completed. One /api/data request refreshes every dashboard component.
+let lastLoadedRevision = -1;
 let dashboardUpdateInProgress = false;
+let pendingBackendRevision = null;
+
 async function update(){
     if (dashboardUpdateInProgress) return;
     dashboardUpdateInProgress = true;
@@ -1658,7 +1656,6 @@ async function update(){
         const d = await response.json();
         if(!d) return;
 
-        // Chart title date info (UTC): daily graph = day number, monthly graph = month name.
         const shortMonths = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
         const fullMonths = ['January','February','March','April','May','June','July','August','September','October','November','December'];
         const now = new Date();
@@ -1666,7 +1663,7 @@ async function update(){
         document.getElementById('c24title').innerText = shortMonths[monIdx] + ' ' + now.getUTCDate() + ' · Hourly';
         document.getElementById('cmtitle').innerText = fullMonths[monIdx] + ' · Daily';
 
-        document.getElementById('last_hour_val').innerText = d.stats.last_hour;
+        document.getElementById('last_hour_val').innerText = d.stats.this_hour;
         document.getElementById('today_val').innerText = d.stats.today;
         document.getElementById('month_val').innerText = d.stats.month;
         document.getElementById('last_val').innerText = d.stats.last_time + " (" + d.stats.last_dur + "s)";
@@ -1677,7 +1674,7 @@ async function update(){
                     const element = document.getElementById(prefix + '_' + suffix);
                     if(element) element.innerText = '-';
                 });
-                ['size', 'weight', 'q', 'LOS_speed', 'radial_wind_ms'].forEach(suffix => {
+                ['size', 'weight', 'q'].forEach(suffix => {
                     const element = document.getElementById(prefix + '_' + suffix);
                     if(element) element.innerText = '~ -';
                 });
@@ -1689,14 +1686,6 @@ async function update(){
             document.getElementById(prefix + '_size').innerText = "~ " + top.size;
             document.getElementById(prefix + '_weight').innerText = "~ " + top.weight;
             document.getElementById(prefix + '_q').innerText = "~ " + top.q;
-            document.getElementById(prefix + '_radial_wind_ms').innerText =
-                top.radial_wind_ms !== null && top.radial_wind_ms !== undefined
-                    ? "~ " + Number(top.radial_wind_ms).toFixed(2)
-                    : "~ -";
-            document.getElementById(prefix + '_LOS_speed').innerText =
-                top.LOS_speed !== null && top.LOS_speed !== undefined
-                    ? "~ " + Number(top.LOS_speed).toFixed(3)
-                    : "~ -";
             document.getElementById(prefix + '_peaks').innerText =
                 top.peaks !== null && top.peaks !== undefined ? top.peaks : "-";
             document.getElementById(prefix + '_date_info').innerText = top.date ? ("Detected on " + top.date + " at " + top.time + " UTC") : "";
@@ -1709,47 +1698,50 @@ async function update(){
 
         if(!charts.cm) charts.cm=makeChart('cm', d.charts.month.labels, d.charts.month.data, '#ff8800', 'Month (Daily)');
         else { charts.cm.data.labels=d.charts.month.labels; charts.cm.data.datasets[0].data=d.charts.month.data; charts.cm.update('none'); }
+
+        if(d.spectrogram_data && d.spectrogram_data.matrix) {
+            renderSpectrogram(d.spectrogram_data);
+        }
+        if(d.meta) lastLoadedRevision = Number(d.meta.revision || 0);
     } catch (error) {
         console.warn('Dashboard data refresh failed:', error);
     } finally {
         dashboardUpdateInProgress = false;
-    }
-}
-
-// Spectrogram refreshes only every 15 minutes (matching the backend cron),
-// so it always reflects the latest newly loaded records.
-let spectrogramUpdateInProgress = false;
-async function updateSpectrogram(){
-    if (spectrogramUpdateInProgress) return;
-    spectrogramUpdateInProgress = true;
-    try {
-        const response = await fetch('/api/data', { cache: 'no-store' });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        const d = await response.json();
-        if(d && d.spectrogram_data && d.spectrogram_data.matrix) {
-            renderSpectrogram(d.spectrogram_data);
+        if (pendingBackendRevision !== null && pendingBackendRevision !== lastLoadedRevision) {
+            pendingBackendRevision = null;
+            update();
         }
-    } catch (error) {
-        console.warn('Spectrogram refresh failed:', error);
-    } finally {
-        spectrogramUpdateInProgress = false;
     }
 }
 
-// Refresh intervals:
-//  - update() runs every 60s (hourly/monthly charts & stats).
-//  - updateSpectrogram() runs every 15 min, right after the backend cron pulls
-//    the latest records, so the spectrogram always shows the newest data.
-setInterval(update, 60000);
-update();
+function connectBackendUpdates(){
+    const source = new EventSource('/api/updates');
+    source.addEventListener('dashboard-update', event => {
+        try {
+            const message = JSON.parse(event.data);
+            const revision = Number(message.revision);
+            if (Number.isFinite(revision) && revision !== lastLoadedRevision) {
+                pendingBackendRevision = revision;
+                update();
+            }
+        } catch (error) {
+            console.warn('Invalid backend update notification:', error);
+        }
+    });
+    source.onerror = () => {
+        // EventSource reconnects automatically. No fixed 60-second full refresh is needed.
+        console.warn('Backend update stream interrupted; waiting for automatic reconnection.');
+    };
+}
 
-setInterval(updateSpectrogram, 15 * 60 * 1000);
-// Fire the first spectrogram refresh shortly after page load so we never show stale data.
-setTimeout(updateSpectrogram, 1000);
+update().finally(connectBackendUpdates);
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) update();
+});
 </script>
 </body>
 </html>
-""")
+""", station_title=station_title, station_subtitle=station_subtitle, solar_longitude_bins=SOLAR_LONGITUDE_BINS)
 
 
 if __name__ == "__main__":
