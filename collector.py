@@ -1,312 +1,609 @@
 #!/usr/bin/env python3
-import subprocess
-import sqlite3
-import datetime
+"""GRAVES meteor echo collector using continuous RTL-SDR IQ capture.
+
+The RTL-SDR does not attach UTC timestamps to individual samples. The collector
+therefore timestamps each synchronous I/Q output block on arrival, groups an
+integer number of blocks into an FFT window, and maps the monotonic host clock
+to Raspberry Pi UTC. Absolute UTC accuracy still depends on system-clock
+synchronisation and USB/host capture latency.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import queue
 import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import time
+import threading
+from typing import Optional
+
 import numpy as np
 
-# ==========================================
-# GRAVES RADAR DATA ACQUISITION CONFIG
-# ==========================================
+from station_config import load_station_config
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "hlohovec.sqlite3")
-TUNER_GAIN = "40.2"  # Hardware gain in dB
-THRESHOLD_DB = 12.0  # Detection threshold over dynamic noise floor (dB)
+STATION_CONFIG = load_station_config(os.path.join(BASE_DIR, "station.toml"))
+STATION = STATION_CONFIG["station"]
+ANTENNA = STATION_CONFIG["antenna"]
+RECEIVER = STATION_CONFIG["receiver"]
+RADAR = STATION_CONFIG["radar"]
+ACQUISITION = STATION_CONFIG["acquisition"]
+DETECTOR = STATION_CONFIG["detector"]
+TIME_CONFIG = STATION_CONFIG["time"]
+DATABASE_CONFIG = STATION_CONFIG["database"]
 
-TARGET_FREQ_HZ = 143050000  # GRAVES Radar frequency (143.050 MHz)
-SPEED_OF_LIGHT_M_S = 299792458.0
-SWEEP_RANGE = "143.025M:143.075M:20"  # FFT step 20 Hz for precise Doppler detection
-WINDOW_BW_HZ = 3000  # Monitored window +/- 1500 Hz
-GUARD_BAND_HZ = 5000  # Sideband width for background noise evaluation
-MIN_DURATION_MS = 100  # Minimum echo duration required for database store
+DB_PATH = os.path.join(BASE_DIR, DATABASE_CONFIG["filename"])
 
-def init_db():
-    """Create the event table and add columns required by the current collector."""
+# Station and acquisition settings are loaded from station.toml.
+TUNER_GAIN_DB = float(RECEIVER["tuner_gain_db"])
+FREQ_PPM_ERROR = float(RECEIVER["frequency_correction_ppm"])
+TARGET_FREQ_HZ = int(RADAR["frequency_hz"])
+CENTER_FREQ_HZ = int(ACQUISITION["center_frequency_hz"])
+SAMPLE_RATE_HZ = int(ACQUISITION["sample_rate_hz"])
+RTL_BLOCK_BYTES = int(ACQUISITION["rtl_block_bytes"])
+CAPTURE_QUEUE_BLOCKS = int(ACQUISITION["capture_queue_blocks"])
+FFT_SIZE = int(ACQUISITION["fft_size"])
+FFT_HOP_SAMPLES = int(ACQUISITION["fft_hop_samples"])
+BIN_WIDTH_HZ = SAMPLE_RATE_HZ / FFT_SIZE
+
+WINDOW_BW_HZ = int(DETECTOR["window_bandwidth_hz"])
+GUARD_BAND_HZ = int(DETECTOR["guard_bandwidth_hz"])
+THRESHOLD_DB = float(DETECTOR["threshold_db"])
+MIN_DURATION_MS = int(DETECTOR["minimum_duration_ms"])
+NTP_MONITOR_INTERVAL_SECONDS = float(TIME_CONFIG["ntp_monitor_interval_seconds"])
+
+FRAME_DURATION_NS = round(FFT_SIZE / SAMPLE_RATE_HZ * 1_000_000_000)
+if FFT_SIZE % (RTL_BLOCK_BYTES // 2) != 0:
+    raise RuntimeError("FFT_SIZE must be an integer multiple of RTL I/Q transfer blocks.")
+
+
+def init_db() -> None:
+    """Create new tables/columns without changing or deleting historical rows."""
     conn = sqlite3.connect(DB_PATH, timeout=30)
     try:
         cur = conn.cursor()
         cur.execute("PRAGMA journal_mode = WAL")
         cur.execute("PRAGMA synchronous = NORMAL")
         cur.execute("PRAGMA busy_timeout = 5000")
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS automatic_data (
+        cur.execute(
+            """CREATE TABLE IF NOT EXISTS automatic_data (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                utc_date TEXT,
-                utc_time TEXT,
+                utc_date TEXT NOT NULL,
+                utc_time TEXT NOT NULL,
                 event_status TEXT,
-                lasting_ms INTEGER,
-                peaks_count INTEGER DEFAULT 0,
-                lasting_scans INTEGER DEFAULT 0,
-                freq_shift INTEGER DEFAULT 0,
+                lasting_ms INTEGER NOT NULL,
+                peaks_count INTEGER NOT NULL DEFAULT 0,
+                lasting_scans INTEGER NOT NULL DEFAULT 0,
+                freq_shift INTEGER NOT NULL DEFAULT 0,
                 max_snr REAL,
                 LOS_speed REAL,
-                radial_wind_ms REAL
-            )
-        """)
-
-        cur.execute("PRAGMA table_info(automatic_data)")
-        existing_columns = {column[1] for column in cur.fetchall()}
-        required_columns = {
+                radial_wind_ms REAL,
+                freq_shift_hz REAL,
+                utc_start_ns INTEGER,
+                utc_end_ns INTEGER,
+                fft_window_ms REAL,
+                timestamp_source TEXT,
+                time_sync_status TEXT,
+                time_sync_reference TEXT,
+                time_sync_service TEXT,
+                ntp_offset_ns INTEGER,
+                ntp_root_distance_ns INTEGER,
+                ntp_delay_ns INTEGER,
+                ntp_jitter_ns INTEGER,
+                ntp_server TEXT
+            )"""
+        )
+        existing = {row[1] for row in cur.execute("PRAGMA table_info(automatic_data)")}
+        additions = {
             "lasting_scans": "INTEGER NOT NULL DEFAULT 0",
             "freq_shift": "INTEGER NOT NULL DEFAULT 0",
             "max_snr": "REAL",
             "LOS_speed": "REAL",
             "radial_wind_ms": "REAL",
+            "freq_shift_hz": "REAL",
+            "utc_start_ns": "INTEGER",
+            "utc_end_ns": "INTEGER",
+            "fft_window_ms": "REAL",
+            "timestamp_source": "TEXT",
+            "time_sync_status": "TEXT",
+            "time_sync_reference": "TEXT",
+            "time_sync_service": "TEXT",
+            "ntp_offset_ns": "INTEGER",
+            "ntp_root_distance_ns": "INTEGER",
+            "ntp_delay_ns": "INTEGER",
+            "ntp_jitter_ns": "INTEGER",
+            "ntp_server": "TEXT",
         }
-        for column_name, column_type in required_columns.items():
-            if column_name not in existing_columns:
-                cur.execute(
-                    f"ALTER TABLE automatic_data ADD COLUMN {column_name} {column_type}"
-                )
+        for name, column_type in additions.items():
+            if name not in existing:
+                cur.execute(f"ALTER TABLE automatic_data ADD COLUMN {name} {column_type}")
 
+        cur.execute(
+            """CREATE TABLE IF NOT EXISTS event_scans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id INTEGER NOT NULL,
+                scan_index INTEGER NOT NULL,
+                sample_start_index INTEGER NOT NULL,
+                sample_end_index INTEGER NOT NULL,
+                utc_timestamp_ns INTEGER NOT NULL,
+                freq_shift_hz REAL NOT NULL,
+                snr_db REAL NOT NULL,
+                noise_floor_db REAL NOT NULL,
+                peak_power_db REAL NOT NULL,
+                peaks_count INTEGER NOT NULL DEFAULT 0,
+                sample_rate_hz INTEGER NOT NULL,
+                fft_size INTEGER NOT NULL,
+                UNIQUE(event_id, scan_index),
+                FOREIGN KEY(event_id) REFERENCES automatic_data(id)
+            )"""
+        )
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_event_scans_event ON event_scans(event_id, scan_index)")
         conn.commit()
     finally:
         conn.close()
 
 
-def open_database_connection():
-    """Open the collector's long-lived write connection with WAL-safe settings."""
+def open_database_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
-def count_spectral_peaks(spectrum_slice, threshold_snr, noise_floor):
-    """
-    Count real local spectral maxima above the detection threshold.
-
-    Important: do not force a minimum of one peak. The stored peaks_count is
-    an event-shape metric, so a scan with no qualifying local maximum must
-    contribute zero peaks.
-    """
-    peaks = 0
-    arr = np.asarray(spectrum_slice)
-
-    if len(arr) < 3:
+def count_spectral_peaks(spectrum_db: np.ndarray, threshold_snr: float, noise_floor_db: float) -> int:
+    """Count local spectral maxima above the scan's noise-floor threshold."""
+    if spectrum_db.size < 3:
         return 0
-
-    for i in range(1, len(arr) - 1):
-        if arr[i] > arr[i - 1] and arr[i] > arr[i + 1]:
-            if (arr[i] - noise_floor) >= threshold_snr:
-                peaks += 1
-
-    return peaks
+    left = spectrum_db[:-2]
+    mid = spectrum_db[1:-1]
+    right = spectrum_db[2:]
+    return int(np.count_nonzero((mid > left) & (mid > right) & ((mid - noise_floor_db) >= threshold_snr)))
 
 
-def main():
-    init_db()
-    db_conn = open_database_connection()
+def read_exact(stream, byte_count: int) -> Optional[bytes]:
+    """Read exactly byte_count bytes, returning None on a clean end of stream."""
+    chunks = bytearray()
+    while len(chunks) < byte_count:
+        part = stream.read(byte_count - len(chunks))
+        if not part:
+            if not chunks:
+                return None
+            raise EOFError(
+                f"RTL-SDR stream ended mid-block ({len(chunks)}/{byte_count} bytes)."
+            )
+        chunks.extend(part)
+    return bytes(chunks)
 
-    cmd = [
-        "rtl_power",
-        "-f", SWEEP_RANGE,
-        "-g", TUNER_GAIN,
-        "-i", "0.2"
+
+def capture_iq_blocks(stream, output_queue, finished, stop_event, errors) -> None:
+    """Read and timestamp each fixed-size synchronous RTL-SDR output block.
+
+    This independent reader thread timestamps blocks before FFT processing, so
+    Python DSP work in the main thread does not become the timestamp source.
+    """
+    try:
+        while not stop_event.is_set():
+            block = read_exact(stream, RTL_BLOCK_BYTES)
+            if block is None:
+                break
+
+            # Bracket monotonic time with realtime reads to estimate the UTC
+            # offset with minimal sampling skew.
+            utc_before_ns = time.time_ns()
+            block_arrival_mono_ns = time.monotonic_ns()
+            utc_after_ns = time.time_ns()
+            utc_offset_ns = ((utc_before_ns + utc_after_ns) // 2) - block_arrival_mono_ns
+
+            try:
+                output_queue.put_nowait((block, block_arrival_mono_ns, utc_offset_ns))
+            except queue.Full:
+                errors.append(
+                    "I/Q capture queue overflowed; processing could not keep up with the receiver."
+                )
+                stop_event.set()
+                break
+    except (OSError, EOFError) as exc:
+        if not stop_event.is_set():
+            errors.append(str(exc))
+    finally:
+        finished.set()
+
+
+def utc_parts_from_ns(timestamp_ns: int) -> tuple[str, str]:
+    seconds, nanoseconds = divmod(int(timestamp_ns), 1_000_000_000)
+    stamp = dt.datetime.fromtimestamp(seconds, tz=dt.timezone.utc)
+    milliseconds = nanoseconds // 1_000_000
+    return stamp.strftime("%Y-%m-%d"), stamp.strftime("%H:%M:%S") + f".{milliseconds:03d}"
+
+
+def spectrum_from_iq(raw_iq: bytes, window: np.ndarray, offsets_hz: np.ndarray):
+    """Return dB spectrum and derived peak measurements for one 51.2 ms IQ frame."""
+    raw = np.frombuffer(raw_iq, dtype=np.uint8)
+    if raw.size != FFT_SIZE * 2:
+        raise ValueError(f"Unexpected IQ byte count: {raw.size}; expected {FFT_SIZE * 2}.")
+
+    i_data = raw[0::2].astype(np.float32) - 127.5
+    q_data = raw[1::2].astype(np.float32) - 127.5
+    iq = (i_data + 1j * q_data).astype(np.complex64)
+    fft_values = np.fft.fftshift(np.fft.fft(iq * window))
+    power_db = 10.0 * np.log10((np.abs(fft_values) ** 2) + 1e-20)
+
+    relative_to_target = offsets_hz - (TARGET_FREQ_HZ - CENTER_FREQ_HZ)
+    noise_mask = (np.abs(relative_to_target) > WINDOW_BW_HZ / 2) & (np.abs(relative_to_target) <= GUARD_BAND_HZ)
+    target_mask = np.abs(relative_to_target) <= WINDOW_BW_HZ / 2
+    if not np.any(noise_mask) or not np.any(target_mask):
+        raise RuntimeError("FFT does not cover the configured target and noise bands.")
+
+    noise_floor_db = float(np.median(power_db[noise_mask]))
+    target_indexes = np.flatnonzero(target_mask)
+    target_power = power_db[target_indexes]
+    local_index = int(np.argmax(target_power))
+    peak_index = int(target_indexes[local_index])
+    peak_power_db = float(power_db[peak_index])
+    snr_db = peak_power_db - noise_floor_db
+
+    # Parabolic interpolation around the FFT maximum gives a sub-bin estimate.
+    fractional_bin = 0.0
+    if 0 < peak_index < FFT_SIZE - 1:
+        y0, y1, y2 = (float(power_db[peak_index - 1]), peak_power_db, float(power_db[peak_index + 1]))
+        denominator = y0 - 2.0 * y1 + y2
+        if abs(denominator) > 1e-12:
+            fractional_bin = max(-0.5, min(0.5, 0.5 * (y0 - y2) / denominator))
+
+    peak_frequency_hz = CENTER_FREQ_HZ + float(offsets_hz[peak_index]) + fractional_bin * BIN_WIDTH_HZ
+    freq_shift_hz = peak_frequency_hz - TARGET_FREQ_HZ
+    peak_count = count_spectral_peaks(power_db[target_indexes], THRESHOLD_DB, noise_floor_db)
+    return {
+        "snr_db": float(snr_db),
+        "noise_floor_db": noise_floor_db,
+        "peak_power_db": peak_power_db,
+        "freq_shift_hz": float(freq_shift_hz),
+        "peaks_count": peak_count,
+    }
+
+
+class MeteorEvent:
+    def __init__(self, timestamp_ns: int, scan_index: int, metrics: dict, time_sync_info: dict):
+        self.start_ns = timestamp_ns
+        self.last_ns = timestamp_ns
+        self.start_scan_index = scan_index
+        self.last_scan_index = scan_index
+        self.max_snr = float(metrics["snr_db"])
+        self.time_sync_info = dict(time_sync_info)
+        self.dominant_freq_shift_hz = float(metrics["freq_shift_hz"])
+        self.total_peaks = 0
+        self.scan_rows = []
+        self.add_scan(timestamp_ns, scan_index, metrics)
+
+    def add_scan(self, timestamp_ns: int, scan_index: int, metrics: dict):
+        self.last_ns = timestamp_ns
+        self.last_scan_index = scan_index
+        self.total_peaks += int(metrics["peaks_count"])
+        if float(metrics["snr_db"]) > self.max_snr:
+            self.max_snr = float(metrics["snr_db"])
+            self.dominant_freq_shift_hz = float(metrics["freq_shift_hz"])
+        self.scan_rows.append((
+            int(scan_index),
+            int(scan_index * FFT_HOP_SAMPLES),
+            int(scan_index * FFT_HOP_SAMPLES + FFT_SIZE),
+            int(timestamp_ns),
+            float(metrics["freq_shift_hz"]),
+            float(metrics["snr_db"]),
+            float(metrics["noise_floor_db"]),
+            float(metrics["peak_power_db"]),
+            int(metrics["peaks_count"]),
+        ))
+
+    @property
+    def duration_ms(self) -> int:
+        duration_ns = max(0, self.last_ns - self.start_ns) + FRAME_DURATION_NS
+        return int(round(duration_ns / 1_000_000))
+
+
+def persist_event(conn: sqlite3.Connection, event: MeteorEvent) -> bool:
+    """Persist one completed event and its per-scan measurements atomically."""
+    if event.duration_ms < MIN_DURATION_MS:
+        return False
+
+    # The event time is the estimated start edge of its first 51.2 ms FFT window.
+    start_ns = event.start_ns - FRAME_DURATION_NS // 2
+    end_ns = event.last_ns + FRAME_DURATION_NS // 2
+    date_str, time_str = utc_parts_from_ns(start_ns)
+    freq_shift_integer = int(round(event.dominant_freq_shift_hz))
+    cur = conn.cursor()
+    cur.execute(
+        """INSERT INTO automatic_data
+           (utc_date, utc_time, event_status, lasting_ms, peaks_count, lasting_scans,
+            freq_shift, max_snr, LOS_speed, radial_wind_ms, freq_shift_hz,
+            utc_start_ns, utc_end_ns, fft_window_ms, timestamp_source,
+            time_sync_status, time_sync_reference, time_sync_service,
+            ntp_offset_ns, ntp_root_distance_ns, ntp_delay_ns, ntp_jitter_ns, ntp_server)
+           VALUES (?, ?, 'Fall', ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            date_str, time_str, event.duration_ms, event.total_peaks,
+            len(event.scan_rows), freq_shift_integer, round(event.max_snr, 2),
+            event.dominant_freq_shift_hz, int(start_ns), int(end_ns),
+            FRAME_DURATION_NS / 1_000_000.0,
+            "rtl_sdr_sync_block_arrival_host_utc_estimate",
+            event.time_sync_info.get("status"),
+            event.time_sync_info.get("reference"),
+            event.time_sync_info.get("service"),
+            event.time_sync_info.get("offset_ns"),
+            event.time_sync_info.get("root_distance_ns"),
+            event.time_sync_info.get("delay_ns"),
+            event.time_sync_info.get("jitter_ns"),
+            event.time_sync_info.get("server"),
+        ),
+    )
+    event_id = int(cur.lastrowid)
+    cur.executemany(
+        """INSERT INTO event_scans
+           (event_id, scan_index, sample_start_index, sample_end_index, utc_timestamp_ns,
+            freq_shift_hz, snr_db, noise_floor_db, peak_power_db, peaks_count,
+            sample_rate_hz, fft_size)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            (event_id, *scan, SAMPLE_RATE_HZ, FFT_SIZE)
+            for scan in event.scan_rows
+        ],
+    )
+    conn.commit()
+    print(
+        f"[DB STORED] ID={event_id} {date_str} {time_str} UTC | "
+        f"duration={event.duration_ms} ms | scans={len(event.scan_rows)} | "
+        f"SNR={event.max_snr:.2f} dB | Doppler={event.dominant_freq_shift_hz:+.2f} Hz | "
+        f"peaks={event.total_peaks} | "
+        f"time_sync={event.time_sync_info.get('status')} "
+        f"({event.time_sync_info.get('reference') or 'no-ref'})",
+        flush=True,
+    )
+    return True
+
+
+def _parse_systemd_time_value_ns(value: str) -> Optional[int]:
+    """Convert systemd-timesyncd duration text (ns/us/ms/s) to integer nanoseconds."""
+    match = re.fullmatch(r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(ns|us|µs|ms|s)\s*", value)
+    if not match:
+        return None
+    magnitude = float(match.group(1))
+    unit = match.group(2)
+    factors = {"ns": 1.0, "us": 1_000.0, "µs": 1_000.0, "ms": 1_000_000.0, "s": 1_000_000_000.0}
+    return int(round(magnitude * factors[unit]))
+
+
+def read_ntp_sync_info() -> dict:
+    """Read systemd-timesyncd/NTP status without requiring Chrony or GNSS/PPS."""
+    info = {
+        "status": "UNKNOWN",
+        "reference": None,
+        "service": TIME_CONFIG["synchronization"],
+        "offset_ns": None,
+        "root_distance_ns": None,
+        "delay_ns": None,
+        "jitter_ns": None,
+        "server": None,
+    }
+    timedatectl = shutil.which("timedatectl")
+    if not timedatectl:
+        return info
+
+    try:
+        synchronized = subprocess.run(
+            [timedatectl, "show", "--property=NTPSynchronized", "--value"],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        if synchronized.returncode == 0:
+            info["status"] = (
+                "NTP_SYNCED" if synchronized.stdout.strip().lower() == "yes" else "UNSYNCED"
+            )
+
+        detail = subprocess.run(
+            [timedatectl, "timesync-status"],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        if detail.returncode == 0:
+            fields = {}
+            for line in detail.stdout.splitlines():
+                if ":" in line:
+                    key, value = line.split(":", 1)
+                    fields[key.strip().lower()] = value.strip()
+
+            info["server"] = fields.get("server")
+            info["reference"] = fields.get("reference") or info["server"]
+            info["offset_ns"] = _parse_systemd_time_value_ns(fields.get("offset", ""))
+            info["root_distance_ns"] = _parse_systemd_time_value_ns(fields.get("root distance", "").split("(", 1)[0].strip())
+            info["delay_ns"] = _parse_systemd_time_value_ns(fields.get("delay", ""))
+            info["jitter_ns"] = _parse_systemd_time_value_ns(fields.get("jitter", ""))
+            if fields.get("leap", "").lower() not in ("", "normal") and info["status"] == "NTP_SYNCED":
+                info["status"] = "UNSYNCED"
+        return info
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return info
+
+
+class NtpSyncMonitor:
+    """Refresh NTP status off the DSP thread and provide a thread-safe snapshot."""
+    def __init__(self, interval_seconds: float = 30.0):
+        self.interval_seconds = interval_seconds
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._info = read_ntp_sync_info()
+        self._thread = threading.Thread(target=self._run, name="ntp-sync-monitor", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval_seconds):
+            updated = read_ntp_sync_info()
+            with self._lock:
+                self._info = updated
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return dict(self._info)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
+def report_time_sync_status(info: dict) -> None:
+    """Report the actual NTP synchronization state available on this station."""
+    offset = info.get("offset_ns")
+    root_distance = info.get("root_distance_ns")
+    offset_text = f"{offset / 1_000_000:+.3f} ms" if offset is not None else "not reported"
+    root_text = f"{root_distance / 1_000_000:.3f} ms" if root_distance is not None else "not reported"
+    if info["status"] == "NTP_SYNCED":
+        print(
+            f"[TIME] NTP synchronised; server={info.get('server') or 'not reported'}; "
+            f"offset={offset_text}; root_distance={root_text}.", flush=True,
+        )
+    elif info["status"] == "UNSYNCED":
+        print("[TIME] WARNING: system clock is not synchronised to NTP. UTC timestamps are not verified.", flush=True)
+    else:
+        print("[TIME] WARNING: could not determine NTP synchronisation state; check timedatectl.", flush=True)
+
+
+def build_rtl_sdr_command() -> list[str]:
+    if not shutil.which("rtl_sdr"):
+        raise FileNotFoundError("'rtl_sdr' command not found. Install the rtl-sdr package.")
+    return [
+        "rtl_sdr",
+        "-f", str(CENTER_FREQ_HZ),
+        "-s", str(SAMPLE_RATE_HZ),
+        "-g", str(TUNER_GAIN_DB),
+        "-p", str(int(round(FREQ_PPM_ERROR))),
+        "-b", str(RTL_BLOCK_BYTES),
+        "-S",  # Synchronous reads give the collector explicit, fixed-size block boundaries.
+        "-",  # Raw unsigned 8-bit interleaved I/Q to stdout.
     ]
 
-    print("=" * 70, flush=True)
-    print("      GRAVES RADAR METEOR DETECTOR (DSP PRO ENGINE)")
-    print("=" * 70, flush=True)
-    print(f" Database : {os.path.abspath(DB_PATH)}", flush=True)
-    print(f" Target   : {TARGET_FREQ_HZ / 1e6:.3f} MHz (Resolution: 20 Hz/bin)", flush=True)
-    print(" Starting acquisition and DSP processing...\n", flush=True)
+
+def main() -> None:
+    init_db()
+    conn = open_database_connection()
+    command = build_rtl_sdr_command()
+
+    print("=" * 72, flush=True)
+    print(f" STATION           : {STATION['name']} ({STATION['id']})", flush=True)
+    print(" GRAVES METEOR RADAR COLLECTOR — CONTINUOUS RTL-SDR IQ", flush=True)
+    print(f" Target frequency : {TARGET_FREQ_HZ / 1e6:.6f} MHz", flush=True)
+    print(f" RTL-SDR centre   : {CENTER_FREQ_HZ / 1e6:.6f} MHz", flush=True)
+    print(f" Sample rate      : {SAMPLE_RATE_HZ:,} samples/s", flush=True)
+    print(f" FFT              : {FFT_SIZE:,} samples / {FRAME_DURATION_NS / 1e6:.1f} ms", flush=True)
+    print(f" Frequency bins   : {BIN_WIDTH_HZ:.5f} Hz", flush=True)
+    print(f" RTL block size   : {RTL_BLOCK_BYTES:,} bytes (~{(RTL_BLOCK_BYTES / 2 / SAMPLE_RATE_HZ) * 1000:.3f} ms each)", flush=True)
+    print(f" Capture queue    : {CAPTURE_QUEUE_BLOCKS} blocks (~{CAPTURE_QUEUE_BLOCKS * RTL_BLOCK_BYTES / 2 / SAMPLE_RATE_HZ * 1000:.1f} ms)", flush=True)
+    print(f" RTL block align  : {FFT_SIZE // (RTL_BLOCK_BYTES // 2)} synchronous blocks per FFT", flush=True)
+    print(" Timestamps       : UTC mapped from I/Q block arrival using the disciplined system clock", flush=True)
+    print(f" Time source      : {TIME_CONFIG['synchronization']} / NTP (UTC system clock)", flush=True)
+    print(" Important        : absolute UTC accuracy depends on NTP quality and USB/host capture latency", flush=True)
+    print("=" * 72, flush=True)
+    ntp_monitor = NtpSyncMonitor(interval_seconds=NTP_MONITOR_INTERVAL_SECONDS)
+    report_time_sync_status(ntp_monitor.snapshot())
+    ntp_monitor.start()
+
+    window = np.hanning(FFT_SIZE).astype(np.float32)
+    offsets_hz = np.fft.fftshift(np.fft.fftfreq(FFT_SIZE, d=1.0 / SAMPLE_RATE_HZ))
+    blocks_per_fft = FFT_SIZE // (RTL_BLOCK_BYTES // 2)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=None, bufsize=0)
+    assert process.stdout is not None
+
+    block_queue = queue.Queue(maxsize=CAPTURE_QUEUE_BLOCKS)
+    capture_finished = threading.Event()
+    capture_stop = threading.Event()
+    capture_errors = []
+    capture_thread = threading.Thread(
+        target=capture_iq_blocks,
+        args=(process.stdout, block_queue, capture_finished, capture_stop, capture_errors),
+        name="rtl-sdr-capture",
+        daemon=True,
+    )
+
+    active_event: Optional[MeteorEvent] = None
+    frame_index = 0
+    pending_blocks = []
+    interrupted = False
+    capture_thread.start()
 
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1
-        )
-    except FileNotFoundError:
-        print(" ERROR: 'rtl_power' command not found! Please install rtl-sdr package.", flush=True)
-        db_conn.close()
-        raise SystemExit(1)
-
-    # Detector state variables
-    in_event = False
-    event_start_time = None
-    last_event_frame_time = None
-    event_intervals = []
-    scans_count = 0
-    total_peaks_detected = 0
-    max_snr_in_event = -999.0
-    dominant_freq_shift = 0
-
-    try:
-        for line in proc.stdout:
-            parts = [p.strip() for p in line.strip().split(',') if p.strip()]
-            if len(parts) < 7:
-                continue
-
+        while True:
             try:
-                freq_low = float(parts[2])
-                freq_step = float(parts[4])
-                powers = np.array([float(p) for p in parts[6:]])
-            except ValueError:
+                block_record = block_queue.get(timeout=0.25)
+            except queue.Empty:
+                if capture_finished.is_set():
+                    break
                 continue
 
-            # Build frequency axis for current FFT frame
-            freqs = freq_low + np.arange(len(powers)) * freq_step
-
-            # 1. Isolate guard band for dynamic noise floor calculation
-            noise_mask = (abs(freqs - TARGET_FREQ_HZ) > (WINDOW_BW_HZ / 2)) & \
-                         (abs(freqs - TARGET_FREQ_HZ) <= GUARD_BAND_HZ)
-
-            if not np.any(noise_mask):
-                noise_floor = np.mean(powers)
-            else:
-                # Median estimation remains immune to external target interference
-                noise_floor = np.median(powers[noise_mask])
-
-            # 2. Extract GRAVES target signal band
-            target_mask = abs(freqs - TARGET_FREQ_HZ) <= (WINDOW_BW_HZ / 2)
-            if not np.any(target_mask):
+            pending_blocks.append(block_record)
+            if len(pending_blocks) < blocks_per_fft:
                 continue
 
-            target_powers = powers[target_mask]
-            target_freqs = freqs[target_mask]
+            # 60 x 4 KiB blocks form one complete 51.2 ms FFT window.
+            raw_iq = b"".join(record[0] for record in pending_blocks)
+            last_block_mono_ns = pending_blocks[-1][1]
+            last_block_utc_offset_ns = pending_blocks[-1][2]
+            frame_midpoint_mono_ns = last_block_mono_ns - FRAME_DURATION_NS // 2
+            frame_utc_ns = frame_midpoint_mono_ns + last_block_utc_offset_ns
+            pending_blocks.clear()
 
-            # 3. Locate dominant peak in target band
-            max_bin_idx = np.argmax(target_powers)
-            max_power = target_powers[max_bin_idx]
-            peak_freq = target_freqs[max_bin_idx]
-
-            # Calculate real-time SNR and Doppler shift
-            current_snr = max_power - noise_floor
-            current_freq_shift = int(round(peak_freq - TARGET_FREQ_HZ))
-
-            now_utc = datetime.datetime.now(datetime.timezone.utc)
-            # UTC timestamp with milliseconds (truncated to 3 digits)
-            timestamp_str = now_utc.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-
-            # Terminal indicator bar
-            meter_len = int(max(0, min(25, current_snr)))
-            meter_bar = "█" * meter_len + "░" * (25 - meter_len)
-
-            # Event detection logic
-            if current_snr >= THRESHOLD_DB:
-                current_scan_peaks = count_spectral_peaks(target_powers, THRESHOLD_DB, noise_floor)
-
-                if not in_event:
-                    in_event = True
-                    event_start_time = now_utc
-                    last_event_frame_time = now_utc
-                    event_intervals = []
-                    scans_count = 1
-                    total_peaks_detected = current_scan_peaks
-                    max_snr_in_event = current_snr
-                    dominant_freq_shift = current_freq_shift
+            metrics = spectrum_from_iq(raw_iq, window, offsets_hz)
+            if metrics["snr_db"] >= THRESHOLD_DB:
+                if active_event is None:
+                    active_event = MeteorEvent(frame_utc_ns, frame_index, metrics, ntp_monitor.snapshot())
                 else:
-                    if last_event_frame_time is not None:
-                        dt_seconds = (now_utc - last_event_frame_time).total_seconds()
-                        if 0.0 < dt_seconds < 10.0:
-                            event_intervals.append(dt_seconds)
+                    active_event.add_scan(frame_utc_ns, frame_index, metrics)
+            elif active_event is not None:
+                persist_event(conn, active_event)
+                active_event = None
 
-                    last_event_frame_time = now_utc
-                    scans_count += 1
-                    total_peaks_detected += current_scan_peaks
-                    if current_snr > max_snr_in_event:
-                        max_snr_in_event = current_snr
-                        # Update Doppler shift corresponding to peak event intensity
-                        dominant_freq_shift = current_freq_shift
-
-                # Print event line with trailing spaces to ensure clean carriage overwrites
+            if frame_index % 20 == 0:
                 print(
-                    f"[{timestamp_str} UTC] SNR: {current_snr:5.1f} dB |{meter_bar}| Shift: {current_freq_shift:+5d} Hz >>> DETECTED <<<    ",
-                    flush=True)
+                    f"[{dt.datetime.fromtimestamp(frame_utc_ns / 1e9, dt.timezone.utc).isoformat(timespec='milliseconds')} UTC] "
+                    f"SNR={metrics['snr_db']:.1f} dB | "
+                    f"Doppler={metrics['freq_shift_hz']:+.1f} Hz | "
+                    f"peaks={metrics['peaks_count']}",
+                    flush=True,
+                )
+            frame_index += 1
 
-            else:
-                if in_event:
-                    # Echo complete -> estimate duration from the UTC timestamps
-                    # recorded when each rtl_power frame is processed. Include one
-                    # representative frame interval for the first detected scan.
-                    if event_start_time is not None and last_event_frame_time is not None:
-                        elapsed_seconds = (last_event_frame_time - event_start_time).total_seconds()
-                    else:
-                        elapsed_seconds = 0.0
-
-                    if event_intervals:
-                        frame_interval_seconds = float(np.median(event_intervals))
-                    else:
-                        frame_interval_seconds = 0.2
-
-                    duration_ms = int(round(
-                        max(0.0, elapsed_seconds) * 1000.0
-                        + frame_interval_seconds * 1000.0
-                    ))
-
-                    # Doppler-derived line-of-sight (LOS) velocity in km/s.
-                    # rtl_power provides the measured spectral peak; this conversion
-                    # is performed here from the Doppler frequency shift.
-                    radial_wind_ms = round(
-                        dominant_freq_shift * SPEED_OF_LIGHT_M_S
-                        / (2.0 * TARGET_FREQ_HZ),
-                        2
-                    )
-                    LOS_speed = round(
-                        dominant_freq_shift * SPEED_OF_LIGHT_M_S
-                        / (2.0 * TARGET_FREQ_HZ * 1000.0),
-                        3
-                    )
-
-                    if duration_ms >= MIN_DURATION_MS:
-                        date_str = event_start_time.strftime("%Y-%m-%d")
-                        time_str = event_start_time.strftime("%H:%M:%S.%f")[:-3]
-
-                        # Persist all Doppler-derived values using the long-lived
-                        # connection. Commit each completed echo immediately.
-                        db_conn.execute("""
-                            INSERT INTO automatic_data
-                            (utc_date, utc_time, event_status, lasting_ms, peaks_count,
-                             lasting_scans, freq_shift, max_snr, LOS_speed, radial_wind_ms)
-                            VALUES (?, ?, 'Fall', ?, ?, ?, ?, ?, ?, ?)
-                        """, (
-                            date_str, time_str, duration_ms, total_peaks_detected,
-                            scans_count, dominant_freq_shift, round(max_snr_in_event, 2),
-                            LOS_speed, radial_wind_ms
-                        ))
-                        db_conn.commit()
-
-                        print("\n" + "=" * 70, flush=True)
-                        print(f" [DB STORED] {date_str} {time_str} UTC")
-                        print(f"  ├─ Duration   : {duration_ms} ms ({scans_count} scans)")
-                        print(f"  ├─ Peak SNR   : {max_snr_in_event:.2f} dB")
-                        print(f"  ├─ Doppler    : {dominant_freq_shift:+d} Hz (Echo Freq: {(TARGET_FREQ_HZ + dominant_freq_shift) / 1e6:.6f} MHz)")
-                        print(f"  ├─ Radial Wind  : {radial_wind_ms:+.2f} m/s (Doppler-derived)")
-                        print(f"  ├─ LOS Speed    : {LOS_speed:+.3f} km/s")
-                        print(f"  └─ Peak Count   : {total_peaks_detected}")
-                        print("=" * 70 + "\n", flush=True)
-
-                    in_event = False
-                    event_start_time = None
-                    last_event_frame_time = None
-                    event_intervals = []
-                    scans_count = 0
-                    total_peaks_detected = 0
-                    max_snr_in_event = -999.0
-                    dominant_freq_shift = 0
-
-                # ZAKOMENTOVANÉ PRE BEH V SYSTEMD: Quiescent background stream display
-                # print(
-                #     f"[{timestamp_str} UTC] SNR: {current_snr:5.1f} dB |{meter_bar}| Noise: {noise_floor:.1f} dBm Shift: {current_freq_shift:+5d} Hz      ",
-                #     end="\r", flush=True)
+        if capture_errors:
+            raise RuntimeError(capture_errors[0])
 
     except KeyboardInterrupt:
-        print("\n\nTerminating DSP engine...", flush=True)
+        interrupted = True
+        print("\nStopping acquisition...", flush=True)
     finally:
-        if proc.poll() is None:
-            proc.terminate()
+        capture_stop.set()
+        if process.poll() is None:
+            process.send_signal(signal.SIGINT)
             try:
-                proc.wait(timeout=5)
+                process.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        if proc.stdout is not None:
-            proc.stdout.close()
-        db_conn.close()
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        capture_thread.join(timeout=3)
+        if process.stdout is not None:
+            process.stdout.close()
+        if active_event is not None:
+            print("[SHUTDOWN] Persisting the final partially observed event.", flush=True)
+            persist_event(conn, active_event)
+        ntp_monitor.stop()
+        conn.close()
+        if not interrupted and process.returncode not in (0, -signal.SIGINT, 130):
+            raise RuntimeError(f"rtl_sdr exited unexpectedly with code {process.returncode}.")
 
 
 if __name__ == "__main__":
