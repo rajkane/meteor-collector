@@ -97,7 +97,7 @@ The TOML file contains these sections:
 | TOML section | Contents |
 |---|---|
 | `[station]` | station ID, display name, country, WGS84 coordinates |
-| `[antenna]` | antenna type, element count, azimuth and elevation |
+| `[antenna]` | antenna type, element count, azimuth, elevation, and polarization |
 | `[receiver]` | manufacturer, model, serial number, tuner gain and PPM correction |
 | `[radar]` | radar name and frequency in Hz |
 | `[acquisition]` | tuning centre, sample rate, I/Q block size, capture queue and FFT parameters |
@@ -106,6 +106,7 @@ The TOML file contains these sections:
 | `[database]` | SQLite database filename |
 | `[processing]` | event-filter threshold, spectrogram range and diffusion coefficient used by a model estimate |
 | `[dashboard]` | title/subtitle composition, coordinate visibility and backend refresh schedule |
+| `[showers]` | enables spectrogram meteor-shower markers and defines their names, IAU codes, and solar-longitude maxima |
 
 The station is currently configured as follows:
 
@@ -115,13 +116,14 @@ The station is currently configured as follows:
 | WGS84 coordinates | `48.429000° N, 17.800000° E` |
 | Antenna | 3-element Yagi |
 | Azimuth / elevation | `260° / 0°` |
+| Antenna polarization | horizontal |
 | Receiver | RTL-SDR Blog V4 |
 | Radar | GRAVES, `143.050 MHz` |
 | Sample rate | `2.4 MS/s` |
 | FFT window | `122880` complex samples (`51.2 ms`) |
 | I/Q block | `4096` bytes |
 
-These are the Hlohovec coordinates previously supplied for this station. For geolocation calculations, they should later be verified at the antenna's exact physical location. Unknown values such as antenna height above ground, polarization and gain are intentionally not guessed.
+These are the Hlohovec coordinates previously supplied for this station. For geolocation calculations, they should later be verified at the antenna's exact physical location. The receiving Yagi polarization is confirmed as horizontal. Antenna height above ground and its exact gain/pattern are not guessed in the configuration.
 
 The dashboard builds its title and subtitle from the same `station.toml` file. Changing the station name, antenna, azimuth, elevation, receiver or radar therefore requires no HTML or Python-code edits. Coordinates are stored in the configuration; their display in the subtitle can be enabled with `dashboard.show_coordinates`.
 
@@ -131,7 +133,7 @@ After editing `station.toml`, restart both the `meteor-collector` and `meteor-da
 
 `station_config.py` is the shared configuration layer, not a separate service. `load_station_config()` reads the TOML file with Python's standard `tomllib` module, checks required sections and fields, and returns the configuration as a dictionary. It raises `StationConfigError` if the file is missing, TOML parsing fails, a required section or field is missing, a value has the wrong type, or selected values fall outside supported ranges. The applications therefore do not silently substitute unrelated defaults when the station configuration is invalid.
 
-Validation includes, among other checks, latitude/longitude ranges, antenna azimuth/elevation, positive frequencies and bandwidths, a positive even I/Q block size, FFT compatibility with the number of complex samples in a block, queue capacity, minimum/maximum event duration, spectrogram dimensions, retry settings, and refresh-minute values from 0 to 59. It also requires `time.reference = "UTC"` and `fft_hop_samples = fft_size`, because the current collector uses non-overlapping FFT windows.
+Validation includes, among other checks, latitude/longitude ranges, antenna azimuth/elevation, positive frequencies and bandwidths, a positive even I/Q block size, FFT compatibility with the number of complex samples in a block, queue capacity, minimum/maximum event duration, spectrogram dimensions, retry settings, refresh-minute values from 0 to 59, and meteor-shower entries (unique code, name, and solar longitude in the range 0–360°). It also requires `time.reference = "UTC"` and `fft_hop_samples = fft_size`, because the current collector uses non-overlapping FFT windows.
 
 `build_dashboard_identity()` builds the dashboard title and subtitle from the station name, antenna, pointing, receiver, and radar. These groups can be hidden with `show_antenna_information`, `show_receiver_information`, and `show_radar_information`; coordinates are included only when `show_coordinates = true`.
 
@@ -149,8 +151,27 @@ Validation includes, among other checks, latitude/longitude ranges, antenna azim
 | `[database]` | SQLite filename; relative paths are resolved from the project root. |
 | `[processing]` | Long-event filter, spectrogram years/bins, and diffusion coefficient used in a physical estimate. |
 | `[dashboard]` | Dashboard text, visibility of station information, UTC refresh minutes, and retry count/interval. |
+| `[showers]` | List of meteor-shower markers shown in the spectrogram. `enabled = false` hides all markers; each item contains `code`, `name`, and `solar_longitude`. |
 
 Not every TOML field is a hardware command. For example, `receiver.serial_number` is empty in the current file and the collector does not use it to select a particular USB receiver. `station.latitude_deg`, `station.longitude_deg`, and `coordinate_reference` are stored station metadata; the dashboard's solar-longitude calculation is geocentric and uses the event's UTC time.
+
+### Meteor-shower markers in the spectrogram
+
+Meteor-shower markers are configured in the `[showers]` section of `station.toml`. The dashboard loads them at startup through `station_config.py`; the list is no longer hard-coded in `dashboard.py`. Each item contains an IAU code, display name, and solar longitude of maximum activity in degrees. Setting `enabled = false` hides all markers without deleting their definitions.
+
+The current list contains 16 reference markers: LYR, ETA, ARI, ZPE, BTA, SDA, CAP, PER, DRA, ORI, STA, NTA, LEO, GEM, URS, and QUA. They provide a visual comparison between detected-echo timing and shower activity periods. **A maximum marker does not mean that an individual echo has been attributed to that shower.** This dashboard feature does not calculate bistatic shower detectability or determine the origin of individual meteors.
+
+Example entry:
+
+```toml
+[showers]
+enabled = true
+items = [
+    { code = "PER", name = "Perseids", solar_longitude = 139.7 },
+]
+```
+
+After changing the list, restart the `meteor-dashboard` service because configuration is loaded when the process starts.
 
 ### Current Hlohovec settings
 
