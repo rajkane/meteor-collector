@@ -1,6 +1,6 @@
 # GRAVES – Meteor Echo Detector
 
-![Meteor radar web dashboard](/images/meteor_radar_dashboard.png)
+![Meteor radar web dashboard](/meteor_radar_dashboard.png)
 
 This project is a passive receiving system for detecting meteor echoes from the GRAVES radar signal at **143.050 MHz**. The receiver monitors the spectrum around the signal, looks for short-term increases in signal power, and stores the measured parameters in an SQLite database when an echo ends. The web dashboard then displays statistics, time-series charts, a solar-longitude spectrogram, and event records.
 
