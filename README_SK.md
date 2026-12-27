@@ -1,8 +1,8 @@
 # GRAVES – detektor meteorických odrazov
 
-![Webový dashboard meteorického radaru](meteor_radar_dashboard.png)
+![Webový dashboard meteorického radaru](/meteor_radar_dashboard.png)
 
-Projekt je pasívny prijímací systém na detekciu meteorických odrazov radarového signálu GRAVES na frekvencii **143,050 MHz**. Prijímač sleduje spektrum v okolí signálu, vyhľadáva krátkodobé zvýšenia výkonu a po skončení echa uloží namerané parametre do databázy SQLite. Webový dashboard následne zobrazuje štatistiky, časové grafy, spektrogram podľa slnečnej dĺžky a priebežné rekordy.
+Projekt je pasívny prijímací systém na detekciu meteorických odrazov radarového signálu GRAVES na frekvencii **143,050 MHz**. Prijímač sleduje spektrum v okolí signálu, vyhľadáva krátkodobé zvýšenia výkonu a po skončení echa uloží namerané parametre do databázy SQLite. Webový dashboard následne zobrazuje štatistiky, časové grafy, spektrogram podľa slnečnej dĺžky a priebežné záznamy.
 
 Systém je iba prijímací – **nič nevysiela**. Je určený na prevádzku na Raspberry Pi alebo inom Linuxovom počítači s kompatibilným RTL-SDR prijímačom.
 
@@ -11,28 +11,30 @@ Systém je iba prijímací – **nič nevysiela**. Je určený na prevádzku na 
 Projekt tvoria dve hlavné aplikácie:
 
 - **`collector.py`** – spúšťa systémový nástroj `rtl_power`, spracúva jeho spektrálne skeny, odhaduje úroveň šumu, sleduje signál v okolí 143,050 MHz a deteguje meteorické echa. Po skončení udalosti uloží jej parametre do SQLite.
-- **`dashboard.py`** – poskytuje webové rozhranie cez Flask. Načíta údaje z databázy, priebežne aktualizuje štatistiky a pripravuje spektrogram a rekordy.
+- `dashboard.py` – poskytuje webové rozhranie cez Flask. Načíta nové údaje z databázy inkrementálne, udržiava časovo obmedzenú pamäťovú cache, aktualizuje štatistiky a rekordy a pripravuje spektrogram.
 
 Oba skripty používajú databázu **`hlohovec.sqlite3`**, ktorú vytvárajú alebo aktualizujú v rovnakom adresári, v akom sa nachádzajú zdrojové súbory. Cesta teda nezávisí od aktuálneho pracovného adresára ani od toho, odkiaľ je spustená systemd služba.
 
 Dashboard zobrazuje najmä:
 
-- počet udalostí za aktuálnu hodinu, deň a mesiac,
+- počet udalostí v aktuálnej UTC hodine, za dnešný UTC deň a aktuálny UTC mesiac,
 - čas a trvanie posledného zaznamenaného echa,
 - hodinový a denný graf udalostí,
 - päťročný spektrogram podľa slnečnej dĺžky,
 - rekord **Longest Echo** – najdlhšiu udalosť, ktorá prešla filtrom,
 - rekord **Strongest Echo** – udalosť s najvyšším skóre vypočítaným z trvania a SNR.
 
-Spektrogram má 360 binov slnečnej dĺžky v rozsahu 0–359°. Hodnota 360° predstavuje iba pravý okraj osi. Kliknutím na bin sa zobrazia udalosti priradené k danému roku a slnečnej dĺžke.
+Spektrogram má 360 binov slnečnej dĺžky v rozsahu 0–359°. Hodnota 360° predstavuje iba pravý okraj osi. Tooltip pri pohybe kurzora zobrazuje intenzitu a počet udalostí v bunke pod kurzorom. Hover aj kliknutie používajú rovnaké mapovanie súradníc kurzora na riadok a bin, takže výber nezávisí od toho, ktoré susedné bunky obsahujú dáta. Kliknutím na ľubovoľný bin vrátane prázdneho sa otvorí tabuľka udalostí pre príslušný solárny rok a slnečnú dĺžku; pri prázdnom bine tabuľka zobrazí nulový počet záznamov.
+
+Vertikálna os používa **solárne roky**, nie kalendárne roky. Jeden solárny rok trvá od okamihu jednej marcovej jarnej rovnodennosti po okamih nasledujúcej jarnej rovnodennosti. Riadok označený napríklad `2026/27` preto zahŕňa udalosti od jarnej rovnodennosti v roku 2026 až po nasledujúcu jarnú rovnodennosť v roku 2027. Slnečná dĺžka sa v tomto období mení od 0° po 360°; po prekročení 360° sa začne nový solárny rok. Najnovší solárny rok je zobrazený v hornom riadku.
 
 ## Hardvér
 
 Základná zostava pozostáva z počítača Raspberry Pi, RTL-SDR prijímača a antény vhodnej na príjem signálu GRAVES v pásme 143 MHz.
 
-![Raspberry Pi 5 a SDR prijímač](rpi5_sdr_meteor_radar.jpeg)
+![Raspberry Pi 5 a SDR prijímač](/rpi5_sdr_meteor_radar.jpeg)
 
-![Trojprvková Yagi anténa pre príjem meteorických odrazov](yagi_meteor_radar.jpeg)
+![Trojprvková Yagi anténa pre príjem meteorických odrazov](/yagi_meteor_radar.jpeg)
 
 Konkrétny model prijímača, anténa, jej polarizácia a smerovanie závisia od použitej prijímacej stanice. Dôležité je, aby prijímač a anténna sústava spoľahlivo pokrývali frekvenciu **143,050 MHz**.
 
@@ -91,7 +93,7 @@ Test ukonči kombináciou `Ctrl+C`. Ak sa objaví chyba prístupu k zariadeniu, 
 Hlavné parametre príjmu a detekcie sú definované ako konštanty na začiatku súboru `collector.py`:
 
 | Konštanta | Predvolená hodnota | Význam |
-|---|---:|---|
+| ----------------- | ----------------------: | ------------------------------------------------------ |
 | `TUNER_GAIN` | `40.2` | zosilnenie tunera v dB |
 | `THRESHOLD_DB` | `12.0` | detekčný prah SNR nad odhadovanou úrovňou šumu |
 | `TARGET_FREQ_HZ` | `143050000` | cieľová frekvencia 143,050 MHz |
@@ -102,7 +104,7 @@ Hlavné parametre príjmu a detekcie sú definované ako konštanty na začiatku
 
 Collector spúšťa `rtl_power` s intervalom `0.2 s`. Detekcia sa začne, keď rozdiel medzi maximom v sledovanom pásme a odhadnutou úrovňou šumu dosiahne aspoň `12 dB`. Udalosť sa uloží až po jej skončení a iba vtedy, ak dosiahne minimálne trvanie `100 ms`.
 
-Po skončení udalosti sa ukladajú najmä dátum a čas UTC s presnosťou na milisekundy, trvanie, počet spracovaných skenov, počet lokálnych spektrálnych peakov, Dopplerov frekvenčný posun a maximálne SNR.
+Po skončení udalosti sa ukladajú najmä dátum a čas UTC s presnosťou na milisekundy, trvanie, počet spracovaných skenov, počet lokálnych spektrálnych peakov, Dopplerov frekvenčný posun, maximálne SNR a Dopplerom odvodené rýchlostné hodnoty `radial_wind_ms` a `LOS_speed`. `radial_wind_ms` je uložené v m/s na dve desatinné miesta a `LOS_speed` v km/s na tri desatinné miesta.
 
 ## Manuálne spustenie
 
@@ -133,7 +135,7 @@ IP adresu Raspberry Pi zistíš napríklad príkazom:
 hostname -I
 ```
 
-Backend načíta nové záznamy pri štarte a potom ich kontroluje každých 15 minút – v minútach `00`, `15`, `30` a `45`. Webová stránka obnovuje štatistiky a grafy každých 60 sekúnd; spektrogram obnovuje každých 15 minút.
+Backend načíta nové záznamy pri štarte a potom ich kontroluje každých 15 minút – v minútach `00`, `15`, `30` a `45`. Webová stránka obnovuje štatistiky a grafy každých 60 sekúnd; spektrogram načíta z API každých 15 minút. Backend spektrogram prepočíta iba po príchode nových platných udalostí alebo po zmene jeho retenčného rozsahu.
 
 ## Spustenie ako systemd služby
 
@@ -248,7 +250,9 @@ GET /api/bin?r=<riadok>&c=<bin>
 
 - `/` – webové rozhranie dashboardu.
 - `/api/data` – štatistiky, rekordy, údaje grafov a spektrogram.
-- `/api/bin` – podrobnosti udalostí patriacich do vybraného binu spektrogramu. Parametre `r` a `c` označujú index riadka a binu; neplatné hodnoty vracajú HTTP `400`.
+- `/api/bin` – podrobnosti udalostí patriacich do vybraného binu spektrogramu. Parametre `r` a `c` označujú index riadka a binu; neplatné hodnoty vracajú HTTP `400`. Odpoveď obsahuje okrem iného Dopplerov posun, `radial_wind_ms`, `LOS_speed`, SNR a počet peakov.
+
+Tooltip spektrogramu zobrazuje intenzitu aj skutočný počet udalostí v bunke. Používa okamžitú aktualizáciu bez animácie, aby pri pohybe myši nezobrazoval predchádzajúcu bunku. Kliknutie používa aktuálnu dátovú sadu grafu a otvorí detail vybraného roku a slnečnej dĺžky.
 
 Dashboard používa Flask vstavaný webový server (`app.run`) na porte `5000`. Nemá vlastnú autentifikáciu. Je určený na použitie v dôveryhodnej lokálnej sieti; **nevystavuj port 5000 priamo do verejného internetu**. Na verejné sprístupnenie je potrebné samostatne nakonfigurovať vhodný produkčný WSGI server, HTTPS, reverznú proxy a prístupové pravidlá. Tieto prvky nie sú súčasťou aktuálneho projektu.
 
@@ -260,7 +264,7 @@ Databáza `hlohovec.sqlite3` sa nachádza vedľa skriptov. Collector vytvára a 
 
 Medzi hlavné tabuľky patria:
 
-- `automatic_data` – namerané udalosti vrátane UTC dátumu a času, trvania, počtu peakov a skenov, Dopplerovho posunu, maximálneho SNR a odvodeného LOS údaja,
+- `automatic_data` – namerané udalosti vrátane UTC dátumu a času, trvania, počtu peakov a skenov, Dopplerovho posunu, maximálneho SNR, `radial_wind_ms` a `LOS_speed`,
 - `top_meteor_records` – postupnosť rekordov **Longest Echo**,
 - `strongest_echo_records` – postupnosť rekordov **Strongest Echo**,
 - `blocked_events` – udalosti vylúčené z vyhodnocovania spolu s dôvodom,
@@ -277,8 +281,9 @@ Dashboard vyhodnocuje udalosti so stavom `Fall`. Vylučuje neplatné alebo podoz
 - **Duration** – trvanie detegovaného echa.
 - **SNR** – maximálny pomer signálu k odhadovanej úrovni šumu počas udalosti.
 - **Doppler** – frekvenčný posun dominantného spektrálneho peaku voči 143,050 MHz.
-- **LOS speed** – hodnota vypočítaná z Dopplerovho posunu; nejde o priame meranie rýchlosti meteoroidu ani o meranie atmosférického vetra.
-- Hodnoty veľkosti, hmotnosti a elektrónovej čiarovej hustoty označené `~` sú modelové odhady, nie priame merania meteoroidu.
+- **Radial wind (`radial_wind_ms`)** – radiálna rýchlostná zložka odvodená z Dopplerovho frekvenčného posunu, uložená v m/s. Názov stĺpca je historický; nejde o nezávislé meranie atmosférického vetra.
+- **LOS speed (`LOS_speed`)** – tá istá Dopplerom odvodená radiálna rýchlostná zložka vyjadrená v km/s. Nejde o priame meranie celkovej rýchlosti meteoroidu ani o meranie atmosférického vetra.
+- Hodnoty veľkosti, hmotnosti a elektrónovej čiarovej hustoty označené `~` sú modelové odhady, nie priame merania meteoroidu. Dopplerom odvodené hodnoty radiálnej rýchlosti sú tiež zobrazované s `~`, aby sa odlíšili od nezávislého merania.
 
 Skóre pre rekord **Strongest Echo** je:
 
@@ -337,8 +342,10 @@ Testy overujú výpočet vybraných odvodených hodnôt, filtrovanie podozrivýc
 
 ## Poznámky a obmedzenia
 
-- Spektrogram zobrazuje päť posledných rokov s dátami; dashboard si na jeho výpočet drží v pamäti približne šesť rokov udalostí. Databáza sa týmto limitom nemaže ani neskracuje.
-- Slnečná dĺžka sa počíta pomocou Astropy. Pri chybe výpočtu sa použije záložná aproximácia a do logu sa zapíše upozornenie.
+- Spektrogram zobrazuje päť najnovších solárnych rokov; aktuálny solárny rok sa zobrazuje aj vtedy, keď zatiaľ neobsahuje žiadne udalosti. Dashboard si na jeho výpočet drží v pamäti približne šesť rokov udalostí. Cache sa pri pravidelných aktualizáciách orezáva podľa `MEMORY_RETENTION_DAYS`. Databáza sa týmto limitom nemaže ani neskracuje.
+- Slnečná dĺžka sa počíta pomocou Astropy. Výsledok sa v rámci procesu cachuje podľa unikátneho UTC dátumu, preto sa pre viac udalostí z rovnakého dňa nevykonáva rovnaká transformácia opakovane. Pri chybe výpočtu sa použije záložná aproximácia a do logu sa zapíše upozornenie.
+- Historické migrácie `LOS_speed`, `radial_wind_ms` a presnosti časových značiek sa evidujú vo `dashboard_metadata` a vykonajú sa iba raz pre danú verziu migrácie. Chýbajúce historické hodnoty `radial_wind_ms` sa dopĺňajú z `freq_shift`; surové udalosti sa nemažú.
+- Collector používa jedno dlhodobo otvorené SQLite spojenie na zápis udalostí a potvrdzuje každú dokončenú udalosť samostatným commitom. WAL umožňuje súbežné čítanie dashboardom.
 - Dashboard nemá autentifikáciu a používa vstavaný Flask server. Bez ďalšej konfigurácie ho nevystavuj priamo na internet.
 - SQLite databáza, virtuálne prostredie a logy sú v `.gitignore`; pri zálohovaní alebo prenose databázy s tým počítaj.
 
@@ -347,3 +354,7 @@ Testy overujú výpočet vybraných odvodených hodnôt, filtrovanie podozrivýc
 Projekt je licencovaný pod **GNU Affero General Public License v3.0 alebo novšou** (`AGPL-3.0-or-later`). Úplné znenie licencie je v súbore `LICENSE` v zdrojovom repozitári.
 
 Kód môžeš používať, upravovať a šíriť v súlade s podmienkami AGPL. Ak upravenú verziu dashboardu sprístupníš používateľom cez sieť, licencia vyžaduje sprístupniť im aj zodpovedajúci zdrojový kód tejto verzie.
+
+## Zdrojový kód
+
+[GitHub – rajkane/meteor-collector](https://github.com/rajkane/meteor-collector)
