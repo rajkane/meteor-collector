@@ -97,7 +97,7 @@ Konfigurácia obsahuje tieto sekcie:
 | Sekcia TOML | Obsah |
 |---|---|
 | `[station]` | ID, zobrazovaný názov, krajina, WGS84 súradnice |
-| `[antenna]` | typ antény, počet prvkov, azimut a elevácia |
+| `[antenna]` | typ antény, počet prvkov, azimut, elevácia a polarizácia |
 | `[receiver]` | výrobca, model, sériové číslo, zisk tunera a PPM korekcia |
 | `[radar]` | názov radaru a frekvencia v Hz |
 | `[acquisition]` | stredná frekvencia, vzorkovacia frekvencia, veľkosť I/Q bloku, front a FFT parametre |
@@ -106,6 +106,7 @@ Konfigurácia obsahuje tieto sekcie:
 | `[database]` | názov SQLite databázy |
 | `[processing]` | prah filtrovania, rozsah spektrogramu a difúzny koeficient používaný modelovým odhadom |
 | `[dashboard]` | skladanie titulku/podtitulku, viditeľnosť súradníc a plán obnovy backendu |
+| `[showers]` | povolenie značiek meteorických rojov a ich názvy, IAU kódy a slnečné dĺžky maxím v spektrograme |
 
 Aktuálne hodnoty stanice sú nastavené nasledovne:
 
@@ -115,13 +116,14 @@ Aktuálne hodnoty stanice sú nastavené nasledovne:
 | Súradnice WGS84 | `48.429000° N, 17.800000° E` |
 | Anténa | 3-element Yagi |
 | Azimut / elevácia | `260° / 0°` |
+| Polarizácia antény | horizontálna |
 | Prijímač | RTL-SDR Blog V4 |
 | Radar | GRAVES, `143.050 MHz` |
 | Vzorkovacia frekvencia | `2.4 MS/s` |
 | FFT okno | `122880` komplexných vzoriek (`51.2 ms`) |
 | I/Q blok | `4096` bajtov |
 
-Súradnice sú hodnoty Hlohovca, ktoré boli predtým poskytnuté pre túto stanicu. Pre geolokačné výpočty ich treba neskôr potvrdiť meraním presne v mieste antény. Neznáme parametre, napríklad výška antény nad terénom, polarizácia a zisk, nie sú doplnené odhadom.
+Súradnice sú hodnoty Hlohovca, ktoré boli predtým poskytnuté pre túto stanicu. Pre geolokačné výpočty ich treba neskôr potvrdiť meraním presne v mieste antény. Potvrdená polarizácia prijímacej Yagi je horizontálna. Výška antény nad terénom a jej presný zisk/diagram nie sú v konfigurácii odhadované.
 
 Dashboard skladá titulok a podtitulok z rovnakého súboru `station.toml`. Pri zmene názvu stanice, antény, azimutu, elevácie, prijímača alebo radaru preto nie je potrebné upravovať HTML ani Python kód. Súradnice sa ukladajú v konfigurácii; ich zobrazenie v podtitulku možno zapnúť cez `dashboard.show_coordinates`.
 
@@ -131,7 +133,7 @@ Po úprave `station.toml` reštartuj služby `meteor-collector` aj `meteor-dashb
 
 `station_config.py` je spoločná konfiguračná vrstva; nie je to samostatná služba. Funkcia `load_station_config()` načíta TOML cez štandardný modul `tomllib`, skontroluje povinné sekcie a polia a vráti konfiguráciu ako slovník. Pri chýbajúcom súbore, chybe TOML, chýbajúcej sekcii, nesprávnom type alebo niektorých neplatných rozsahoch vyhodí `StationConfigError`. Aplikácie tak nespustia meranie ani dashboard s ticho dosadenými náhradnými hodnotami.
 
-Validácia okrem iného kontroluje rozsahy zemepisnej šírky a dĺžky, azimut a eleváciu antény, kladné frekvencie a šírky pásiem, kladnú a párnu veľkosť I/Q bloku, kompatibilitu veľkosti FFT s počtom komplexných vzoriek v bloku, kapacitu frontu, minimálne a maximálne trvanie, rozmery spektrogramu, retry parametre a zoznam minút aktualizácie v rozsahu 0–59. Vyžaduje tiež `time.reference = "UTC"` a `fft_hop_samples = fft_size`, pretože aktuálny collector používa neprekrývajúce sa FFT okná.
+Validácia okrem iného kontroluje rozsahy zemepisnej šírky a dĺžky, azimut a eleváciu antény, kladné frekvencie a šírky pásiem, kladnú a párnu veľkosť I/Q bloku, kompatibilitu veľkosti FFT s počtom komplexných vzoriek v bloku, kapacitu frontu, minimálne a maximálne trvanie, rozmery spektrogramu, retry parametre, zoznam minút aktualizácie v rozsahu 0–59 a položky meteorických rojov (jedinečný kód, názov a slnečnú dĺžku v rozsahu 0–360°). Vyžaduje tiež `time.reference = "UTC"` a `fft_hop_samples = fft_size`, pretože aktuálny collector používa neprekrývajúce sa FFT okná.
 
 Funkcia `build_dashboard_identity()` skladá titulok a podtitulok z názvu stanice, antény, smerovania, prijímača a radaru. Jednotlivé skupiny informácií možno skryť cez `show_antenna_information`, `show_receiver_information` a `show_radar_information`; súradnice sa pridajú iba pri `show_coordinates = true`.
 
@@ -149,8 +151,27 @@ Funkcia `build_dashboard_identity()` skladá titulok a podtitulok z názvu stani
 | `[database]` | Názov SQLite súboru; relatívna cesta sa vyhodnotí vzhľadom na koreň projektu. |
 | `[processing]` | Filter dlhých udalostí, počet rokov a binov spektrogramu a difúzny koeficient vo fyzikálnom odhade. |
 | `[dashboard]` | Text dashboardu, viditeľnosť stanícových údajov, UTC minúty obnovy a počet/interval opakovaných pokusov. |
+| `[showers]` | Zoznam značiek meteorických rojov zobrazovaných v spektrograme. `enabled = false` skryje všetky značky; jednotlivé položky obsahujú `code`, `name` a `solar_longitude`. |
 
 Nie všetky polia v TOML sú príkazmi pre hardvér. Napríklad `receiver.serial_number` je v aktuálnom súbore prázdne a collector ho nepoužíva na výber konkrétneho USB prijímača. `station.latitude_deg`, `station.longitude_deg` a `coordinate_reference` sú uložené metadáta stanice; výpočet slnečnej dĺžky v dashboarde je geocentrický a vychádza z UTC času udalosti.
+
+### Meteorické roje v spektrograme
+
+Značky meteorických rojov sa definujú v sekcii `[showers]` súboru `station.toml`. Dashboard ich načíta pri štarte cez `station_config.py`; zoznam už nie je natvrdo zapísaný v `dashboard.py`. Každá položka obsahuje IAU kód, zobrazovaný názov a slnečnú dĺžku maxima v stupňoch. Nastavenie `enabled = false` vypne všetky značky bez odstránenia ich definícií.
+
+Aktuálny zoznam obsahuje 16 referenčných značiek: LYR, ETA, ARI, ZPE, BTA, SDA, CAP, PER, DRA, ORI, STA, NTA, LEO, GEM, URS a QUA. Slúžia na vizuálne porovnanie času výskytu zachytených ech s obdobiami aktivity rojov. **Značka maxima neznamená, že konkrétne echo bolo priradené danému roju.** Dashboard v tejto časti nevypočítava bistatickú detegovateľnosť rojov ani neurčuje pôvod jednotlivých meteorov.
+
+Príklad jednej položky:
+
+```toml
+[showers]
+enabled = true
+items = [
+    { code = "PER", name = "Perseids", solar_longitude = 139.7 },
+]
+```
+
+Po zmene zoznamu reštartuj službu `meteor-dashboard`, pretože konfigurácia sa načítava pri štarte procesu.
 
 ### Aktuálne nastavenie Hlohovca
 
