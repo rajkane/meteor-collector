@@ -53,7 +53,7 @@ def load_station_config(path: Path | str = CONFIG_PATH) -> dict[str, Any]:
 
     required_sections = (
         "station", "antenna", "receiver", "radar", "acquisition",
-        "detector", "time", "database", "processing", "dashboard",
+        "detector", "time", "database", "processing", "dashboard", "showers",
     )
     for section_name in required_sections:
         _require_section(data, section_name)
@@ -97,6 +97,31 @@ def load_station_config(path: Path | str = CONFIG_PATH) -> dict[str, Any]:
     _require(data, "dashboard", "title_prefix", str)
     _require(data, "dashboard", "refresh_retry_count", int)
     _require(data, "dashboard", "refresh_retry_delay_seconds", int)
+    _require(data, "showers", "enabled", bool)
+    items = _require(data, "showers", "items", list)
+    seen_codes: set[str] = set()
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise StationConfigError(f"station.toml: [showers].items[{index}] must be a table")
+        for key in ("code", "name"):
+            value = item.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise StationConfigError(
+                    f"station.toml: [showers].items[{index}].{key} must be a non-empty string"
+                )
+        code = item["code"].strip().upper()
+        if code in seen_codes:
+            raise StationConfigError(f"station.toml: duplicate meteor-shower code: {code}")
+        seen_codes.add(code)
+        longitude = item.get("solar_longitude")
+        if (
+            not isinstance(longitude, (int, float))
+            or isinstance(longitude, bool)
+            or not 0.0 <= float(longitude) < 360.0
+        ):
+            raise StationConfigError(
+                f"station.toml: [showers].items[{index}].solar_longitude must be in [0, 360)"
+            )
 
     station = data["station"]
     antenna = data["antenna"]
