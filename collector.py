@@ -3,8 +3,6 @@ import subprocess
 import sqlite3
 import datetime
 import os
-import sys
-import logging
 import numpy as np
 
 # ==========================================
@@ -22,50 +20,56 @@ WINDOW_BW_HZ = 3000  # Monitored window +/- 1500 Hz
 GUARD_BAND_HZ = 5000  # Sideband width for background noise evaluation
 MIN_DURATION_MS = 100  # Minimum echo duration required for database store
 
-logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
-logger = logging.getLogger("meteor_collector")
-
-
 def init_db():
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    cur = conn.cursor()
-    cur.execute("PRAGMA journal_mode = WAL")
-    cur.execute("PRAGMA synchronous = NORMAL")
-    cur.execute("PRAGMA busy_timeout = 5000")
+    """Create the event table and add columns required by the current collector."""
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        cur = conn.cursor()
+        cur.execute("PRAGMA journal_mode = WAL")
+        cur.execute("PRAGMA synchronous = NORMAL")
+        cur.execute("PRAGMA busy_timeout = 5000")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS automatic_data (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                utc_date TEXT,
+                utc_time TEXT,
+                event_status TEXT,
+                lasting_ms INTEGER,
+                peaks_count INTEGER DEFAULT 0,
+                lasting_scans INTEGER DEFAULT 0,
+                freq_shift INTEGER DEFAULT 0,
+                max_snr REAL,
+                LOS_speed REAL,
+                radial_wind_ms REAL
+            )
+        """)
 
-    # 1. Create table if it does not exist yet
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS automatic_data (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            utc_date TEXT,
-            utc_time TEXT,
-            event_status TEXT,
-            lasting_ms INTEGER,
-            peaks_count INTEGER,
-            lasting_scans INTEGER,
-            freq_shift INTEGER,
-            max_snr REAL,
-            LOS_speed REAL
-        )
-    """)
+        cur.execute("PRAGMA table_info(automatic_data)")
+        existing_columns = {column[1] for column in cur.fetchall()}
+        required_columns = {
+            "lasting_scans": "INTEGER NOT NULL DEFAULT 0",
+            "freq_shift": "INTEGER NOT NULL DEFAULT 0",
+            "max_snr": "REAL",
+            "LOS_speed": "REAL",
+            "radial_wind_ms": "REAL",
+        }
+        for column_name, column_type in required_columns.items():
+            if column_name not in existing_columns:
+                cur.execute(
+                    f"ALTER TABLE automatic_data ADD COLUMN {column_name} {column_type}"
+                )
 
-    # 2. Schema migration check: ensure older database structures are updated automatically
-    cur.execute("PRAGMA table_info(automatic_data)")
-    existing_columns = [column[1] for column in cur.fetchall()]
+        conn.commit()
+    finally:
+        conn.close()
 
-    required_columns = {
-        "lasting_scans": "INTEGER",
-        "freq_shift": "INTEGER",
-        "max_snr": "REAL",
-        "LOS_speed": "REAL",
-    }
 
-    for col_name, col_type in required_columns.items():
-        if col_name not in existing_columns:
-            cur.execute(f"ALTER TABLE automatic_data ADD COLUMN {col_name} {col_type}")
-
-    conn.commit()
-    conn.close()
+def open_database_connection():
+    """Open the collector's long-lived write connection with WAL-safe settings."""
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    return conn
 
 
 def count_spectral_peaks(spectrum_slice, threshold_snr, noise_floor):
@@ -92,6 +96,7 @@ def count_spectral_peaks(spectrum_slice, threshold_snr, noise_floor):
 
 def main():
     init_db()
+    db_conn = open_database_connection()
 
     cmd = [
         "rtl_power",
@@ -117,7 +122,8 @@ def main():
         )
     except FileNotFoundError:
         print(" ERROR: 'rtl_power' command not found! Please install rtl-sdr package.", flush=True)
-        sys.exit(1)
+        db_conn.close()
+        raise SystemExit(1)
 
     # Detector state variables
     in_event = False
@@ -214,9 +220,9 @@ def main():
 
             else:
                 if in_event:
-                    # Echo complete -> calculate the real event duration from
-                    # rtl_power timestamps. The first frame has its own integration
-                    # interval, so include one representative frame interval.
+                    # Echo complete -> estimate duration from the UTC timestamps
+                    # recorded when each rtl_power frame is processed. Include one
+                    # representative frame interval for the first detected scan.
                     if event_start_time is not None and last_event_frame_time is not None:
                         elapsed_seconds = (last_event_frame_time - event_start_time).total_seconds()
                     else:
@@ -235,6 +241,11 @@ def main():
                     # Doppler-derived line-of-sight (LOS) velocity in km/s.
                     # rtl_power provides the measured spectral peak; this conversion
                     # is performed here from the Doppler frequency shift.
+                    radial_wind_ms = round(
+                        dominant_freq_shift * SPEED_OF_LIGHT_M_S
+                        / (2.0 * TARGET_FREQ_HZ),
+                        2
+                    )
                     LOS_speed = round(
                         dominant_freq_shift * SPEED_OF_LIGHT_M_S
                         / (2.0 * TARGET_FREQ_HZ * 1000.0),
@@ -245,26 +256,28 @@ def main():
                         date_str = event_start_time.strftime("%Y-%m-%d")
                         time_str = event_start_time.strftime("%H:%M:%S.%f")[:-3]
 
-                        # Write measured event parameters to SQLite
-                        conn = sqlite3.connect(DB_PATH, timeout=5)
-                        cur = conn.cursor()
-                        cur.execute("PRAGMA busy_timeout = 5000")
-                        cur.execute("""
+                        # Persist all Doppler-derived values using the long-lived
+                        # connection. Commit each completed echo immediately.
+                        db_conn.execute("""
                             INSERT INTO automatic_data
-                            (utc_date, utc_time, event_status, lasting_ms, peaks_count, lasting_scans, freq_shift, max_snr, LOS_speed)
-                            VALUES (?, ?, 'Fall', ?, ?, ?, ?, ?, ?)
-                        """, (date_str, time_str, duration_ms, total_peaks_detected, scans_count, dominant_freq_shift,
-                              round(max_snr_in_event, 2), LOS_speed))
-                        conn.commit()
-                        conn.close()
+                            (utc_date, utc_time, event_status, lasting_ms, peaks_count,
+                             lasting_scans, freq_shift, max_snr, LOS_speed, radial_wind_ms)
+                            VALUES (?, ?, 'Fall', ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            date_str, time_str, duration_ms, total_peaks_detected,
+                            scans_count, dominant_freq_shift, round(max_snr_in_event, 2),
+                            LOS_speed, radial_wind_ms
+                        ))
+                        db_conn.commit()
 
                         print("\n" + "=" * 70, flush=True)
                         print(f" [DB STORED] {date_str} {time_str} UTC")
                         print(f"  ├─ Duration   : {duration_ms} ms ({scans_count} scans)")
                         print(f"  ├─ Peak SNR   : {max_snr_in_event:.2f} dB")
                         print(f"  ├─ Doppler    : {dominant_freq_shift:+d} Hz (Echo Freq: {(TARGET_FREQ_HZ + dominant_freq_shift) / 1e6:.6f} MHz)")
+                        print(f"  ├─ Radial Wind  : {radial_wind_ms:+.2f} m/s (Doppler-derived)")
                         print(f"  ├─ LOS Speed    : {LOS_speed:+.3f} km/s")
-                        print(f"  └─ Peak Count : {total_peaks_detected}")
+                        print(f"  └─ Peak Count   : {total_peaks_detected}")
                         print("=" * 70 + "\n", flush=True)
 
                     in_event = False
@@ -276,12 +289,24 @@ def main():
                     max_snr_in_event = -999.0
                     dominant_freq_shift = 0
 
+                # ZAKOMENTOVANÉ PRE BEH V SYSTEMD: Quiescent background stream display
+                # print(
+                #     f"[{timestamp_str} UTC] SNR: {current_snr:5.1f} dB |{meter_bar}| Noise: {noise_floor:.1f} dBm Shift: {current_freq_shift:+5d} Hz      ",
+                #     end="\r", flush=True)
+
     except KeyboardInterrupt:
         print("\n\nTerminating DSP engine...", flush=True)
     finally:
         if proc.poll() is None:
             proc.terminate()
-            proc.wait(timeout=5)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        db_conn.close()
 
 
 if __name__ == "__main__":
