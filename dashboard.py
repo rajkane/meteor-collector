@@ -30,6 +30,11 @@ RADAR = STATION_CONFIG["radar"]
 DETECTOR = STATION_CONFIG["detector"]
 PROCESSING = STATION_CONFIG["processing"]
 DASHBOARD_CONFIG = STATION_CONFIG["dashboard"]
+SHOWERS_CONFIG = STATION_CONFIG["showers"]
+SPECTROGRAM_SHOWERS = [
+    {"name": item["name"], "lon": float(item["solar_longitude"])}
+    for item in SHOWERS_CONFIG["items"]
+] if SHOWERS_CONFIG["enabled"] else []
 DB_PATH = os.path.join(BASE_DIR, STATION_CONFIG["database"]["filename"])
 
 LEGACY_BLOCKED_EVENT_IDS = {534}
@@ -82,23 +87,6 @@ _bin_years = []
 bin_details_lock = threading.RLock()
 scheduler = None
 
-NORTHERN_SHOWERS = [
-    ("Lyrids", 32.4),
-    ("Eta Aquariids", 45.5),
-    ("Arietids", 76.0),
-    ("Zeta Perseids", 78.0),
-    ("Alpha Cepheids", 103.0),
-    ("Southern Delta Aquariids", 126.0),
-    ("Perseids", 139.8),
-    ("Draconids", 197.0),
-    ("Orionids", 208.0),
-    ("Southern Taurids", 218.0),
-    ("Northern Taurids", 224.0),
-    ("Leonids", 235.3),
-    ("Geminids", 262.2),
-    ("Ursids", 270.5),
-    ("Quadrantids", 283.2),
-]
 
 
 def connect_database():
@@ -601,10 +589,7 @@ def calculate_fft_and_spectrogram(rows_fall):
             "matrix": normalized,
             "counts": count_matrix,
             "years": year_labels,
-            "showers": [
-                {"name": name, "lon": longitude}
-                for name, longitude in NORTHERN_SHOWERS
-            ],
+            "showers": SPECTROGRAM_SHOWERS,
         }
         new_bin_details = [
             [
