@@ -6,6 +6,10 @@ Projekt je pasívny prijímací systém na detekciu meteorických odrazov radaro
 
 Systém je iba prijímací – **nič nevysiela**. Je určený na prevádzku na Raspberry Pi alebo inom Linuxovom počítači s kompatibilným RTL-SDR prijímačom.
 
+Experimentálna prevádzka
+
+Meteor Radar Hlohovec je v súčasnosti v testovacej a vývojovej fáze. Systém sa priebežne optimalizuje a jeho detekčné parametre sa počas testovania menia. Databáza obsahuje historické záznamy získané za rôznych nastavení prijímača a detekčného algoritmu. Zobrazené štatistiky a detekcie sú preto predbežné a nemožno ich zatiaľ považovať za validované vedecké merania meteorickej aktivity.
+
 ## Prehľad systému
 
 Projekt tvoria dve hlavné aplikácie:
