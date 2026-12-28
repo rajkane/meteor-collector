@@ -46,7 +46,7 @@ fft_hop_samples = 51200
 
 [detector]
 threshold_db = 12.0
-continue_threshold_db = 9.0
+continue_threshold_db = 11.0
 end_after_below_frames = 2
 # Total searched width is 5 kHz (+/- 2.5 kHz around the GRAVES carrier).
 window_bandwidth_hz = 5000
