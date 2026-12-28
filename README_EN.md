@@ -127,7 +127,7 @@ The station is currently configured as follows:
 | Sample rate | `1.0 MS/s` |
 | FFT window | `51200` complex samples (`51.2 ms`) |
 | FFT bin spacing | `19.53125 Hz` |
-| I/Q block | `4096` bytes |
+| I/Q block | `102400` bytes |
 
 These are the Hlohovec coordinates previously supplied for this station. For geolocation calculations, they should later be verified at the antenna's exact physical location. The receiving Yagi polarization is confirmed as horizontal. Antenna height above ground and its exact gain/pattern are not guessed in the configuration.
 
@@ -188,14 +188,14 @@ After changing the list, restart the `meteor-dashboard` service because configur
 | Receiver centre frequency | `143.040 MHz` |
 | GRAVES offset from receiver centre | `+10 kHz` (above the FFT DC centre) |
 | Sample rate | `1.0 MS/s` |
-| Synchronous I/Q block | `4096 bytes` (`2048` complex samples; `2.048 ms`) |
-| Capture queue | `256` blocks (about `524.3 ms` of I/Q data) |
+| Synchronous I/Q block | `102400 bytes` (`51200` complex samples; `51.2 ms`) |
+| Capture queue | `32` blocks (about `1638.4 ms` of I/Q data) |
 | FFT window / hop | `51200` complex samples / `51200` samples |
 | FFT window duration | `51.2 ms` |
 | FFT frequency-bin spacing | `19.53125 Hz` |
-| Event start threshold | `12.0 dB SNR` |
-| Event continuation threshold | `9.0 dB SNR` |
-| Consecutive weak frames tolerated | `1`; the event ends on the second consecutive frame below `9 dB` |
+| Event start threshold | `14.0 dB SNR` |
+| Event continuation threshold | `11.0 dB SNR` |
+| Consecutive weak frames tolerated | `1`; the event ends on the second consecutive frame below `11 dB` |
 | Target-band width | `5000 Hz` total (`±2500 Hz` around GRAVES) |
 | Noise-reference outer limit | `7000 Hz` from GRAVES; reference bins lie outside the target band |
 | Minimum stored event-segment duration | `100 ms` |
@@ -211,7 +211,7 @@ After changing the list, restart the `meteor-dashboard` service because configur
 | Coordinate display | disabled |
 | Dashboard refresh | UTC minutes `1, 16, 31, 46`; `3` attempts, `10 s` apart |
 
-The collector uses `rtl_sdr` for a continuous stream of raw unsigned 8-bit interleaved I/Q samples in synchronous mode (`-S`), reading the stream from standard output. At 1.0 MS/s, each FFT window contains 51,200 complex samples, representing 51.2 ms of data. One window consists of exactly 25 blocks of 4,096 bytes (2,048 complex samples per block), so FFT boundaries align with `rtl_sdr` output blocks. Each input block represents 2.048 ms of signal. Windows do not overlap. A separate reader thread timestamps I/Q block arrivals before DSP processing; the queue holds 256 blocks, equivalent to about 524.3 ms of input. The raw I/Q stream is approximately 2 MB/s before application overhead. If the queue fills, the collector reports an overflow and stops acquisition because processing cannot keep up with incoming data.
+The collector uses `rtl_sdr` for a continuous stream of raw unsigned 8-bit interleaved I/Q samples in synchronous mode (`-S`), reading the stream from standard output. At 1.0 MS/s, each FFT window contains 51,200 complex samples, representing 51.2 ms of data. Each FFT window consists of exactly one 102,400-byte block (51,200 complex samples), so every `rtl_sdr` output block aligns with one FFT window. Each input block represents 51.2 ms of signal. Windows do not overlap. A separate reader thread timestamps I/Q block arrivals before DSP processing; the queue holds 32 blocks, equivalent to about 1,638.4 ms of input. The raw I/Q stream is approximately 2 MB/s before application overhead. If the queue fills, the collector reports an overflow and stops acquisition because processing cannot keep up with incoming data.
 
 For each FFT window, the collector applies a Hann window and computes an FFT. With a 1.0 MS/s sample rate and 51,200 samples, the FFT-bin spacing is 19.53125 Hz, the same as in the previous 2.4 MS/s / 122,880-sample configuration. The 51.2 ms integration interval and the non-overlapping hop are therefore retained while fewer I/Q samples are processed per window. The configured target band is 5,000 Hz wide in total (±2,500 Hz around 143.050 MHz). The noise floor is the median power in the reference bins outside that target band and no farther than 7,000 Hz from the GRAVES frequency. With the receiver centre at 143.040 MHz, GRAVES is 10 kHz above the FFT DC centre; the closest edge of the noise-reference band is 3 kHz above DC. SNR is the difference between the strongest bin in the target band and the estimated noise floor. The dominant Doppler peak is refined using parabolic interpolation between adjacent FFT bins; this interpolation does not change the underlying FFT-bin spacing. The peak count is the number of local maxima in the target band that exceed the configured SNR threshold relative to the estimated noise floor.
 
@@ -219,7 +219,7 @@ For each FFT window, the collector applies a Hann window and computes an FFT. Wi
 
 The RTL-SDR does not attach UTC timestamps to individual samples. The collector receives raw I/Q data in synchronous blocks, records a monotonic arrival time for each block, and maps that time to the Raspberry Pi system UTC clock. It separately stores the sample counter so the order and extent of the data can be reconstructed. All stored timestamps are UTC, regardless of the Linux local timezone.
 
-`fft_window_ms` records the 51.2 ms FFT-window duration. Each scan timestamp is estimated from the arrival time of the final synchronous I/Q block in the window, minus half the FFT interval. A separate reader thread records block-arrival time before FFT processing, so DSP processing time does not shift the timestamp. The sample counter is stored separately so the data order and range can be reconstructed. **51.2 ms is the integration-window duration and 2.048 ms is one input-block duration; neither value guarantees absolute UTC accuracy.** The RTL-SDR Blog V4 does not provide hardware UTC timestamps for I/Q samples. NTP synchronises the Raspberry Pi system clock, but it does not remove variable USB latency or timestamp individual samples inside the RTL-SDR.
+`fft_window_ms` records the 51.2 ms FFT-window duration. Each scan timestamp is estimated from the arrival time of the final synchronous I/Q block in the window, minus half the FFT interval. A separate reader thread records block-arrival time before FFT processing, so DSP processing time does not shift the timestamp. The sample counter is stored separately so the data order and range can be reconstructed. **51.2 ms is both the integration-window duration and the duration represented by one input block; neither value guarantees absolute UTC accuracy.** The RTL-SDR Blog V4 does not provide hardware UTC timestamps for I/Q samples. NTP synchronises the Raspberry Pi system clock, but it does not remove variable USB latency or timestamp individual samples inside the RTL-SDR.
 
 #### Existing NTP time synchronisation on Raspberry Pi 5
 
@@ -257,7 +257,7 @@ When an event ends, its summary is stored in `automatic_data`; each FFT scan bel
 
 #### Lifecycle of a detected event
 
-The collector starts a new event when an FFT scan reaches `detector.threshold_db` or higher (currently 12 dB SNR). Once an event is active, scans at or above `detector.continue_threshold_db` (currently 9 dB) are added to it, even when they are below the 12 dB start threshold. A scan below the continuation threshold is not added to `event_scans`; the first consecutive weak scan is tolerated, while the event is ended and persisted when the configured number of consecutive weak scans is reached (currently two). If the signal recovers to the continuation threshold before that limit, the weak-frame counter is reset and the event continues. A signal in the 9–12 dB range can therefore continue an existing event but cannot start a new one. The event summary and its retained scan rows are written to SQLite in one transaction. An event segment shorter than `minimum_duration_ms` is not stored. On a normal shutdown, the currently active partial segment is also persisted.
+The collector starts a new event when an FFT scan reaches `detector.threshold_db` or higher (currently 14 dB SNR). Once an event is active, scans at or above `detector.continue_threshold_db` (currently 11 dB) are added to it, even when they are below the 14 dB start threshold. A scan below the continuation threshold is not added to `event_scans`; the first consecutive weak scan is tolerated, while the event is ended and persisted when the configured number of consecutive weak scans is reached (currently two). If the signal recovers to the continuation threshold before that limit, the weak-frame counter is reset and the event continues. A signal in the 11–14 dB range can therefore continue an existing event but cannot start a new one. The event summary and its retained scan rows are written to SQLite in one transaction. An event segment shorter than `minimum_duration_ms` is not stored. On a normal shutdown, the currently active partial segment is also persisted.
 
 `maximum_duration_ms` is enforced by the collector as a maximum duration for one stored event segment. If a continuous echo continues beyond the configured limit (currently 50,000 ms), the collector persists the current segment and starts a new segment with the current qualifying scan. Acquisition itself is not stopped, and continuation data is not intentionally discarded at the split. The dashboard also retains its 50-second exclusion as a defensive filter for records at or above that duration.
 
