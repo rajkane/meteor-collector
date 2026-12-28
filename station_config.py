@@ -82,6 +82,8 @@ def load_station_config(path: Path | str = CONFIG_PATH) -> dict[str, Any]:
     _require(data, "acquisition", "fft_size", int)
     _require(data, "acquisition", "fft_hop_samples", int)
     _require(data, "detector", "threshold_db", float)
+    _require(data, "detector", "continue_threshold_db", float)
+    _require(data, "detector", "end_after_below_frames", int)
     _require(data, "detector", "window_bandwidth_hz", int)
     _require(data, "detector", "guard_bandwidth_hz", int)
     _require(data, "detector", "minimum_duration_ms", int)
@@ -157,8 +159,32 @@ def load_station_config(path: Path | str = CONFIG_PATH) -> dict[str, Any]:
         raise StationConfigError("radar.frequency_hz must be positive")
     if detector["window_bandwidth_hz"] <= 0 or detector["guard_bandwidth_hz"] <= 0:
         raise StationConfigError("detector bandwidths must be positive")
+    if detector["guard_bandwidth_hz"] <= detector["window_bandwidth_hz"] / 2:
+        raise StationConfigError(
+            "detector.guard_bandwidth_hz must extend beyond half the monitored bandwidth"
+        )
+    if detector["threshold_db"] < 0:
+        raise StationConfigError("detector.threshold_db must be non-negative")
+    if not 0 <= detector["continue_threshold_db"] <= detector["threshold_db"]:
+        raise StationConfigError(
+            "detector.continue_threshold_db must be between 0 and threshold_db"
+        )
+    if detector["end_after_below_frames"] < 1:
+        raise StationConfigError("detector.end_after_below_frames must be at least 1")
     if detector["minimum_duration_ms"] <= 0 or detector["maximum_duration_ms"] <= detector["minimum_duration_ms"]:
         raise StationConfigError("detector duration limits are invalid")
+
+    # Both the target band and its noise-reference band must fit inside the
+    # complex baseband Nyquist interval. Keep DC outside the noise guard band.
+    target_offset_hz = abs(data["radar"]["frequency_hz"] - acquisition["center_frequency_hz"])
+    if target_offset_hz + detector["guard_bandwidth_hz"] >= acquisition["sample_rate_hz"] / 2:
+        raise StationConfigError(
+            "detector target/noise bands must fit within the sampled Nyquist interval"
+        )
+    if target_offset_hz <= detector["guard_bandwidth_hz"]:
+        raise StationConfigError(
+            "the configured DC centre lies inside the detector noise-reference guard band"
+        )
     if not 0.0 <= float(data["processing"]["non_meteor_low_peak_ratio"]) <= 1.0:
         raise StationConfigError("processing.non_meteor_low_peak_ratio must be between 0 and 1")
     if data["processing"]["spectrogram_years"] <= 0 or data["processing"]["solar_longitude_bins"] <= 0:
