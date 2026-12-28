@@ -119,8 +119,10 @@ Aktuálne hodnoty stanice sú nastavené nasledovne:
 | Polarizácia antény | horizontálna |
 | Prijímač | RTL-SDR Blog V4 |
 | Radar | GRAVES, `143.050 MHz` |
-| Vzorkovacia frekvencia | `2.4 MS/s` |
-| FFT okno | `122880` komplexných vzoriek (`51.2 ms`) |
+| Stredná frekvencia prijímača | `143.040 MHz` |
+| Vzorkovacia frekvencia | `1.0 MS/s` |
+| FFT okno | `51200` komplexných vzoriek (`51.2 ms`) |
+| Frekvenčný krok FFT | `19.53125 Hz` |
 | I/Q blok | `4096` bajtov |
 
 Súradnice sú hodnoty Hlohovca, ktoré boli predtým poskytnuté pre túto stanicu. Pre geolokačné výpočty ich treba neskôr potvrdiť meraním presne v mieste antény. Potvrdená polarizácia prijímacej Yagi je horizontálna. Výška antény nad terénom a jej presný zisk/diagram nie sú v konfigurácii odhadované.
@@ -133,7 +135,7 @@ Po úprave `station.toml` reštartuj služby `meteor-collector` aj `meteor-dashb
 
 `station_config.py` je spoločná konfiguračná vrstva; nie je to samostatná služba. Funkcia `load_station_config()` načíta TOML cez štandardný modul `tomllib`, skontroluje povinné sekcie a polia a vráti konfiguráciu ako slovník. Pri chýbajúcom súbore, chybe TOML, chýbajúcej sekcii, nesprávnom type alebo niektorých neplatných rozsahoch vyhodí `StationConfigError`. Aplikácie tak nespustia meranie ani dashboard s ticho dosadenými náhradnými hodnotami.
 
-Validácia okrem iného kontroluje rozsahy zemepisnej šírky a dĺžky, azimut a eleváciu antény, kladné frekvencie a šírky pásiem, kladnú a párnu veľkosť I/Q bloku, kompatibilitu veľkosti FFT s počtom komplexných vzoriek v bloku, kapacitu frontu, minimálne a maximálne trvanie, rozmery spektrogramu, retry parametre, zoznam minút aktualizácie v rozsahu 0–59 a položky meteorických rojov (jedinečný kód, názov a slnečnú dĺžku v rozsahu 0–360°). Vyžaduje tiež `time.reference = "UTC"` a `fft_hop_samples = fft_size`, pretože aktuálny collector používa neprekrývajúce sa FFT okná.
+Validácia okrem iného kontroluje rozsahy zemepisnej šírky a dĺžky, azimut a eleváciu antény, kladné frekvencie a šírky pásiem, kladnú a párnu veľkosť I/Q bloku, kompatibilitu veľkosti FFT s počtom komplexných vzoriek v bloku, kapacitu frontu, minimálne a maximálne trvanie, hodnoty SNR hysterézie, rozmery spektrogramu, retry parametre, zoznam minút aktualizácie v rozsahu 0–59 a položky meteorických rojov (jedinečný kód, názov a slnečnú dĺžku v rozsahu 0–360°). Overuje tiež, či cieľové a šumové pásmo ležia v rámci vzorkovaného Nyquistovho intervalu a či stredová DC frekvencia neleží v pásme referenčného šumu. Vyžaduje `time.reference = "UTC"` a `fft_hop_samples = fft_size`, pretože collector používa neprekrývajúce sa FFT okná.
 
 Funkcia `build_dashboard_identity()` skladá titulok a podtitulok z názvu stanice, antény, smerovania, prijímača a radaru. Jednotlivé skupiny informácií možno skryť cez `show_antenna_information`, `show_receiver_information` a `show_radar_information`; súradnice sa pridajú iba pri `show_coordinates = true`.
 
@@ -146,7 +148,7 @@ Funkcia `build_dashboard_identity()` skladá titulok a podtitulok z názvu stani
 | `[receiver]` | Zisk tunera a PPM korekciu odovzdanú príkazu `rtl_sdr`; výrobca/model slúžia aj na zobrazenie informácií. |
 | `[radar]` | Referenčnú frekvenciu GRAVES, voči ktorej sa počíta Dopplerov posun, a text v podtitulku. |
 | `[acquisition]` | Ladenie prijímača, vzorkovaciu frekvenciu, veľkosť synchronného I/Q bloku, kapacitu frontu a parametre FFT. |
-| `[detector]` | Prah SNR, sledované pásmo, pásmo na odhad šumu a minimálne trvanie uloženého echa; maximálne trvanie používa dashboard ako filter. |
+| `[detector]` | Prah SNR na začatie a pokračovanie udalosti, tolerovaný počet slabých skenov, cieľové/šumové pásma a minimálne/maximálne trvanie segmentu udalosti. |
 | `[time]` | Požadovanú časovú referenciu a interval obnovovania údajov NTP. Nastavenie samo nekonfiguruje službu NTP v Linuxe; názov služby sa používa ako konfiguračný údaj a metadátum v záznamoch. |
 | `[database]` | Názov SQLite súboru; relatívna cesta sa vyhodnotí vzhľadom na koreň projektu. |
 | `[processing]` | Filter dlhých udalostí, počet rokov a binov spektrogramu a difúzny koeficient vo fyzikálnom odhade. |
@@ -179,18 +181,21 @@ Po zmene zoznamu reštartuj službu `meteor-dashboard`, pretože konfigurácia s
 |---|---:|
 | Zisk tunera | `40.2 dB` |
 | Frekvenčná korekcia | `0.0 ppm` (príkaz `rtl_sdr` dostáva zaokrúhlenú celočíselnú hodnotu) |
-| Stredná frekvencia prijímača | `143.300 MHz` |
-| Vzorkovacia frekvencia | `2.4 MS/s` |
-| Synchronný I/Q blok | `4096 bytes` |
-| Front zachytávania | `512` blokov |
-| FFT okno / hop | `122880` komplexných vzoriek / `122880` vzoriek |
+| Stredná frekvencia prijímača | `143.040 MHz` |
+| Odstup GRAVES od stredu prijímača | `+10 kHz` (nad stredom FFT/DC) |
+| Vzorkovacia frekvencia | `1.0 MS/s` |
+| Synchronný I/Q blok | `4096 bajtov` (`2048` komplexných vzoriek; `2.048 ms`) |
+| Front zachytávania | `256` blokov (približne `524.3 ms` I/Q dát) |
+| FFT okno / hop | `51200` komplexných vzoriek / `51200` vzoriek |
 | Dĺžka FFT okna | `51.2 ms` |
 | Frekvenčný krok FFT | `19.53125 Hz` |
-| Prah detekcie | `12.0 dB SNR` |
-| Šírka cieľového pásma | `3000 Hz` |
-| Vonkajšia hranica pásma odhadu šumu | `5000 Hz` od cieľovej frekvencie |
-| Minimálne trvanie uloženého echa | `100 ms` |
-| Maximálne trvanie akceptované dashboardom | menej než `50000 ms` |
+| Prah začatia udalosti | `12.0 dB SNR` |
+| Prah pokračovania udalosti | `9.0 dB SNR` |
+| Tolerované slabé skeny za sebou | `1`; udalosť sa ukončí pri druhom po sebe idúcom skene pod `9 dB` |
+| Šírka cieľového pásma | celkovo `5000 Hz` (`±2500 Hz` okolo GRAVES) |
+| Vonkajšia hranica pásma odhadu šumu | `7000 Hz` od frekvencie GRAVES; referenčné biny ležia mimo cieľového pásma |
+| Minimálne trvanie uloženého segmentu | `100 ms` |
+| Maximálne trvanie segmentu | `50000 ms`; dlhšiu súvislú udalosť collector rozdelí |
 | Časová referencia / synchronizácia | `UTC` / `systemd-timesyncd` |
 | NTP monitor | každých `30 s` |
 | Databáza | `hlohovec.sqlite3` (relatívne ku koreňu projektu) |
@@ -202,15 +207,15 @@ Po zmene zoznamu reštartuj službu `meteor-dashboard`, pretože konfigurácia s
 | Zobrazenie súradníc | vypnuté |
 | Obnova dashboardu | UTC minúty `1, 16, 31, 46`; `3` pokusy, odstup `10 s` |
 
-Collector používa `rtl_sdr` na kontinuálny tok surových 8-bitových I/Q vzoriek v synchronnom režime (`-S`) a číta ho cez štandardný výstup. Pri vzorkovacej frekvencii 2,4 MS/s obsahuje FFT okno 122 880 komplexných vzoriek, teda 51,2 ms dát. Jedno okno tvorí presne 60 blokov po 4 096 bajtov; hranice FFT okien sa preto zarovnávajú na bloky `rtl_sdr`. Okná sa neprekrývajú. Samostatné vlákno označuje príchod I/Q blokov časom ešte pred DSP spracovaním; front má kapacitu 512 blokov. Ak sa front zaplní, collector zaznamená chybu pretečenia a zastaví akvizíciu, pretože spracovanie nestíha prijímať dáta.
+Collector používa `rtl_sdr` na kontinuálny tok surových prekladaných 8-bitových I/Q vzoriek v synchronnom režime (`-S`) a číta ho cez štandardný výstup. Pri vzorkovacej frekvencii 1,0 MS/s obsahuje FFT okno 51 200 komplexných vzoriek, teda 51,2 ms dát. Jedno okno tvorí presne 25 blokov po 4 096 bajtov (2 048 komplexných vzoriek na blok); hranice FFT okien sa preto zarovnávajú na bloky `rtl_sdr`. Jeden vstupný blok predstavuje 2,048 ms signálu. Okná sa neprekrývajú. Samostatné vlákno označuje príchod I/Q blokov časom ešte pred DSP spracovaním; front má kapacitu 256 blokov, čo zodpovedá približne 524,3 ms vstupných dát. Samotný I/Q tok predstavuje približne 2 MB/s bez započítania réžie aplikácie. Ak sa front zaplní, collector zaznamená chybu pretečenia a zastaví akvizíciu, pretože spracovanie nestíha prijímať dáta.
 
-Pre každé FFT okno sa vytvorí Hannovo okno a vypočíta FFT. Šumová úroveň je medián výkonu v referenčnom pásme mimo cieľového pásma; SNR je rozdiel medzi najsilnejším binom v cieľovom pásme a touto úrovňou šumu. Dopplerov posun dominantného maxima sa spresňuje parabolickou interpoláciou medzi susednými FFT binmi. Počet peakov je počet lokálnych maxím v cieľovom pásme, ktoré prekročia prah SNR voči odhadnutému šumu.
+Pre každé FFT okno sa vytvorí Hannovo okno a vypočíta FFT. Pri vzorkovacej frekvencii 1,0 MS/s a 51 200 vzorkách je frekvenčný krok FFT 19,53125 Hz, rovnako ako v predchádzajúcej konfigurácii 2,4 MS/s a 122 880 vzoriek. Zachovávame teda integračný interval 51,2 ms aj neprekrývajúci sa krok, ale spracúvame menej I/Q vzoriek. Cieľové pásmo má celkovú šírku 5 000 Hz (±2 500 Hz okolo 143,050 MHz). Šumová úroveň je medián výkonu v referenčných binoch mimo cieľového pásma a najviac 7 000 Hz od frekvencie GRAVES. Pri stredovej frekvencii prijímača 143,040 MHz leží GRAVES 10 kHz nad stredom FFT (DC); najbližší okraj referenčného šumového pásma je 3 kHz nad DC. SNR je rozdiel medzi najsilnejším binom v cieľovom pásme a odhadnutou úrovňou šumu. Dopplerov posun dominantného maxima sa spresňuje parabolickou interpoláciou medzi susednými FFT binmi; interpolácia nemení základný krok FFT binov. Počet peakov je počet lokálnych maxím v cieľovom pásme, ktoré prekročia konfigurovaný prah SNR voči odhadnutému šumu.
 
 ### Časové značky a UTC
 
 RTL-SDR neposkytuje časové značky UTC priamo pri vzorkách. Collector prijíma surový I/Q tok v synchronných blokoch, každému bloku zaznamená monotónny čas príchodu a tento čas mapuje na systémové UTC hodiny Raspberry Pi. Samostatne uchováva aj počítadlo vzoriek, aby bolo možné rekonštruovať poradie a rozsah dát. Všetky uložené časy sú UTC bez ohľadu na lokálne časové pásmo Linuxu.
 
-`fft_window_ms` zaznamenáva dĺžku FFT okna (51,2 ms). Časová značka každého okna sa odhaduje z času príchodu posledného synchronného I/Q bloku, od ktorého sa odpočíta polovica FFT intervalu. Čas príchodu zaznamenáva samostatné vlákno ešte pred výpočtom FFT, aby čas DSP spracovania neposúval časovú značku. Počítadlo vzoriek sa uchováva oddelene na rekonštrukciu rozsahu dát. **51,2 ms je dĺžka integračného okna; 0,853 ms je trvanie jedného vstupného bloku. Ani jedna z týchto hodnôt nie je zárukou absolútnej UTC presnosti.** RTL-SDR Blog V4 neposkytuje hardvérové UTC časové značky I/Q vzoriek. NTP synchronizuje systémové hodiny Raspberry Pi, ale neodstráni premenlivé oneskorenie USB ani neoznačí jednotlivé vzorky časom priamo v prijímači.
+`fft_window_ms` zaznamenáva dĺžku FFT okna (51,2 ms). Časová značka každého okna sa odhaduje z času príchodu posledného synchronného I/Q bloku, od ktorého sa odpočíta polovica FFT intervalu. Čas príchodu zaznamenáva samostatné vlákno ešte pred výpočtom FFT, aby čas DSP spracovania neposúval časovú značku. Počítadlo vzoriek sa uchováva oddelene na rekonštrukciu rozsahu dát. **51,2 ms je dĺžka integračného okna; 2,048 ms je trvanie jedného vstupného bloku. Ani jedna z týchto hodnôt nie je zárukou absolútnej UTC presnosti.** RTL-SDR Blog V4 neposkytuje hardvérové UTC časové značky I/Q vzoriek. NTP synchronizuje systémové hodiny Raspberry Pi, ale neodstráni premenlivé oneskorenie USB ani neoznačí jednotlivé vzorky časom priamo v prijímači.
 
 #### Existujúca synchronizácia NTP na Raspberry Pi 5
 
@@ -248,9 +253,9 @@ Po skončení udalosti sa uloží záznam do `automatic_data`; jednotlivé FFT s
 
 #### Životný cyklus detegovanej udalosti
 
-Collector vytvorí udalosť pri prvom FFT skene, ktorého maximálne SNR v cieľovom pásme dosiahne alebo prekročí `detector.threshold_db`. Ďalšie nadprahové skeny pridáva do tej istej udalosti. Udalosť sa ukončí pri prvom skene pod prahom; jej súhrn a všetky skeny sa zapíšu do databázy v jednej transakcii. Udalosť kratšia než `minimum_duration_ms` sa neuloží. Pri korektnom vypnutí sa uloží aj práve rozpracovaná udalosť.
+Collector vytvorí novú udalosť, keď FFT sken dosiahne alebo prekročí `detector.threshold_db` (aktuálne 12 dB SNR). Počas aktívnej udalosti sa do nej pridávajú aj skeny s hodnotou aspoň `detector.continue_threshold_db` (aktuálne 9 dB), hoci nedosahujú počiatočný prah 12 dB. Sken pod prahom pokračovania sa do `event_scans` nepridá; prvý po sebe idúci slabý sken sa toleruje, ale po dosiahnutí nakonfigurovaného počtu po sebe idúcich slabých skenov (aktuálne dva) sa udalosť ukončí a uloží. Ak sa signál pred dosiahnutím tohto limitu vráti aspoň na 9 dB, počítadlo slabých skenov sa vynuluje a udalosť pokračuje. Signál v rozsahu 9–12 dB teda môže pokračovať v už aktívnej udalosti, ale nemôže založiť novú. Súhrn udalosti a zachované riadky skenov sa zapíšu do SQLite v jednej transakcii. Segment kratší než `minimum_duration_ms` sa neuloží. Pri korektnom vypnutí sa uloží aj práve rozpracovaný segment.
 
-`maximum_duration_ms` nie je časovač, ktorý by v collectore násilne ukončil meranie. V aktuálnej implementácii ho dashboard používa ako horný limit pri výbere meteorických udalostí: záznamy s trvaním rovnakým alebo väčším než 50 sekúnd sa nezapočítajú do štatistík, grafov ani spektrogramu a nevstupujú do nových rekordov.
+`maximum_duration_ms` collector vynucuje ako maximálne trvanie jedného uloženého segmentu udalosti. Ak súvislé echo pokračuje dlhšie než nakonfigurovaný limit (aktuálne 50 000 ms), collector uloží dovtedajší segment a aktuálny vyhovujúci sken použije ako začiatok ďalšieho segmentu. Samotná akvizícia sa nezastaví a pokračovanie signálu sa pri rozdelení zámerne nestráca. Dashboard si zároveň ponecháva hranicu 50 sekúnd ako dodatočný ochranný filter záznamov s trvaním rovnakým alebo väčším než táto hodnota.
 
 Pre udalosti s trvaním aspoň 10 sekúnd sa navyše kontroluje pomer `peaks_count / lasting_scans`. Udalosť sa vyradí, ak nemá žiadny peak alebo ak je tento pomer menší než `processing.non_meteor_low_peak_ratio`. Kratšie udalosti týmto dodatočným pomerovým filtrom neprechádzajú. Dashboard spracúva len záznamy so stavom `Fall`. V tabuľke `blocked_events` je okrem toho evidované explicitné vylúčenie známeho historického záznamu ID `534`.
 
