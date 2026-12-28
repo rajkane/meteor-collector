@@ -4,8 +4,9 @@
 The RTL-SDR does not attach UTC timestamps to individual samples. The collector
 therefore timestamps each synchronous I/Q output block on arrival, groups an
 integer number of blocks into an FFT window, and maps the monotonic host clock
-to Raspberry Pi UTC. Absolute UTC accuracy still depends on system-clock
-synchronisation and USB/host capture latency.
+to Raspberry Pi UTC. Completed events are persisted by a separate SQLite writer
+thread so database I/O does not block the DSP loop. Absolute UTC accuracy still
+depends on system-clock synchronisation and USB/host capture latency.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import sqlite3
 import subprocess
 import time
 import threading
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 
@@ -310,7 +311,7 @@ class MeteorEvent:
 
 
 def update_event_state(
-    conn: sqlite3.Connection,
+    event_sink: Callable[[MeteorEvent], None],
     active_event: Optional[MeteorEvent],
     below_continue_frames: int,
     timestamp_ns: int,
@@ -336,7 +337,7 @@ def update_event_state(
     if snr_db < CONTINUE_THRESHOLD_DB:
         below_continue_frames += 1
         if below_continue_frames >= END_AFTER_BELOW_FRAMES:
-            persist_event(conn, active_event)
+            event_sink(active_event)
             return None, 0
         return active_event, below_continue_frames
 
@@ -346,7 +347,7 @@ def update_event_state(
     projected_duration_ms = int(round(projected_duration_ns / 1_000_000))
 
     if projected_duration_ms > MAX_DURATION_MS:
-        persist_event(conn, active_event)
+        event_sink(active_event)
         # This is a continuation segment, so the lower continuation threshold
         # is sufficient to begin it after a maximum-duration rollover.
         active_event = MeteorEvent(timestamp_ns, scan_index, metrics, time_sync_info)
@@ -414,6 +415,127 @@ def persist_event(conn: sqlite3.Connection, event: MeteorEvent) -> bool:
         flush=True,
     )
     return True
+
+
+class DatabaseWriter:
+    """Persist completed events on a dedicated thread with its own SQLite connection.
+
+    The DSP thread only enqueues completed events. The bounded queue prevents
+    unbounded memory growth; a full queue is treated as a fatal acquisition
+    error rather than silently dropping a meteor event.
+    """
+
+    _STOP = object()
+
+    def __init__(self, queue_size: int = 128):
+        if queue_size < 1:
+            raise ValueError("Database writer queue_size must be at least 1.")
+        self._queue = queue.Queue(maxsize=queue_size)
+        self._ready = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="sqlite-event-writer",
+            daemon=True,
+        )
+        self._lock = threading.Lock()
+        self._startup_error: Optional[str] = None
+        self._event_error: Optional[str] = None
+        self._started = False
+
+    def start(self) -> None:
+        self._thread.start()
+        self._ready.wait()
+        if self._startup_error:
+            self._thread.join()
+            raise RuntimeError(f"Database writer could not start: {self._startup_error}")
+        self._started = True
+        print("[DB WRITER] Dedicated SQLite writer thread started.", flush=True)
+
+    def submit(self, event: MeteorEvent) -> None:
+        """Queue an event without waiting for SQLite I/O on the DSP thread."""
+        self.raise_if_failed()
+        if not self._started or not self._thread.is_alive():
+            raise RuntimeError("Database writer is not running.")
+        try:
+            self._queue.put_nowait((event, time.monotonic()))
+        except queue.Full as exc:
+            raise RuntimeError(
+                "Database writer queue is full; refusing to discard a completed event."
+            ) from exc
+
+    def raise_if_failed(self) -> None:
+        with self._lock:
+            error = self._event_error or self._startup_error
+        if error:
+            raise RuntimeError(f"Database writer failed: {error}")
+
+    def _record_event_error(self, message: str) -> None:
+        with self._lock:
+            if self._event_error is None:
+                self._event_error = message
+
+    def _run(self) -> None:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            try:
+                conn = open_database_connection()
+            except Exception as exc:
+                with self._lock:
+                    self._startup_error = f"{type(exc).__name__}: {exc}"
+                self._ready.set()
+                return
+
+            self._ready.set()
+            while True:
+                item = self._queue.get()
+                try:
+                    if item is self._STOP:
+                        break
+
+                    event, submitted_at = item
+                    started_at = time.monotonic()
+                    try:
+                        persist_event(conn, event)
+                    except Exception as exc:
+                        try:
+                            conn.rollback()
+                        except sqlite3.Error:
+                            pass
+                        message = f"{type(exc).__name__}: {exc}"
+                        self._record_event_error(message)
+                        print(f"[DB WRITER] ERROR while storing event: {message}", flush=True)
+                    else:
+                        queue_wait_ms = (started_at - submitted_at) * 1000.0
+                        write_ms = (time.monotonic() - started_at) * 1000.0
+                        print(
+                            f"[DB WRITER] queue_wait={queue_wait_ms:.1f} ms | "
+                            f"write={write_ms:.1f} ms | pending={self._queue.qsize()}",
+                            flush=True,
+                        )
+                finally:
+                    self._queue.task_done()
+        except Exception as exc:
+            message = f"writer thread terminated: {type(exc).__name__}: {exc}"
+            self._record_event_error(message)
+            self._ready.set()
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def stop(self) -> None:
+        """Drain all queued events, then stop the writer thread."""
+        if not self._started:
+            return
+        while self._thread.is_alive():
+            try:
+                self._queue.put(self._STOP, timeout=0.25)
+                break
+            except queue.Full:
+                continue
+        self._thread.join()
+        self._started = False
+        self.raise_if_failed()
+        print("[DB WRITER] Queue drained; SQLite writer stopped.", flush=True)
 
 
 def _parse_systemd_time_value_ns(value: str) -> Optional[int]:
@@ -539,7 +661,6 @@ def build_rtl_sdr_command() -> list[str]:
 
 def main() -> None:
     init_db()
-    conn = open_database_connection()
     command = build_rtl_sdr_command()
 
     print("=" * 72, flush=True)
@@ -563,36 +684,46 @@ def main() -> None:
     print(f" Time source      : {TIME_CONFIG['synchronization']} / NTP (UTC system clock)", flush=True)
     print(" Important        : absolute UTC accuracy depends on NTP quality and USB/host capture latency", flush=True)
     print("=" * 72, flush=True)
+
     ntp_monitor = NtpSyncMonitor(interval_seconds=NTP_MONITOR_INTERVAL_SECONDS)
-    report_time_sync_status(ntp_monitor.snapshot())
-    ntp_monitor.start()
-
-    window = np.hanning(FFT_SIZE).astype(np.float32)
-    offsets_hz = np.fft.fftshift(np.fft.fftfreq(FFT_SIZE, d=1.0 / SAMPLE_RATE_HZ))
-    blocks_per_fft = FFT_SIZE // (RTL_BLOCK_BYTES // 2)
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=None, bufsize=0)
-    assert process.stdout is not None
-
-    block_queue = queue.Queue(maxsize=CAPTURE_QUEUE_BLOCKS)
-    capture_finished = threading.Event()
+    database_writer = DatabaseWriter(queue_size=128)
+    database_writer_started = False
+    process: Optional[subprocess.Popen] = None
+    capture_thread: Optional[threading.Thread] = None
     capture_stop = threading.Event()
-    capture_errors = []
-    capture_thread = threading.Thread(
-        target=capture_iq_blocks,
-        args=(process.stdout, block_queue, capture_finished, capture_stop, capture_errors),
-        name="rtl-sdr-capture",
-        daemon=True,
-    )
-
+    capture_finished = threading.Event()
+    capture_errors: list[str] = []
+    interrupted = False
     active_event: Optional[MeteorEvent] = None
     below_continue_frames = 0
     frame_index = 0
     pending_blocks = []
-    interrupted = False
-    capture_thread.start()
+    shutdown_errors: list[str] = []
 
     try:
+        database_writer.start()
+        database_writer_started = True
+        report_time_sync_status(ntp_monitor.snapshot())
+        ntp_monitor.start()
+
+        window = np.hanning(FFT_SIZE).astype(np.float32)
+        offsets_hz = np.fft.fftshift(np.fft.fftfreq(FFT_SIZE, d=1.0 / SAMPLE_RATE_HZ))
+        blocks_per_fft = FFT_SIZE // (RTL_BLOCK_BYTES // 2)
+
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=None, bufsize=0)
+        assert process.stdout is not None
+
+        block_queue = queue.Queue(maxsize=CAPTURE_QUEUE_BLOCKS)
+        capture_thread = threading.Thread(
+            target=capture_iq_blocks,
+            args=(process.stdout, block_queue, capture_finished, capture_stop, capture_errors),
+            name="rtl-sdr-capture",
+            daemon=True,
+        )
+        capture_thread.start()
+
         while True:
+            database_writer.raise_if_failed()
             try:
                 block_record = block_queue.get(timeout=0.25)
             except queue.Empty:
@@ -604,7 +735,7 @@ def main() -> None:
             if len(pending_blocks) < blocks_per_fft:
                 continue
 
-            # An integer number of synchronous RTL blocks forms one FFT window.
+            # Each configured RTL block is one complete FFT window for this station.
             raw_iq = b"".join(record[0] for record in pending_blocks)
             last_block_mono_ns = pending_blocks[-1][1]
             last_block_utc_offset_ns = pending_blocks[-1][2]
@@ -614,7 +745,7 @@ def main() -> None:
 
             metrics = spectrum_from_iq(raw_iq, window, offsets_hz)
             active_event, below_continue_frames = update_event_state(
-                conn=conn,
+                event_sink=database_writer.submit,
                 active_event=active_event,
                 below_continue_frames=below_continue_frames,
                 timestamp_ns=frame_utc_ns,
@@ -641,7 +772,7 @@ def main() -> None:
         print("\nStopping acquisition...", flush=True)
     finally:
         capture_stop.set()
-        if process.poll() is None:
+        if process is not None and process.poll() is None:
             process.send_signal(signal.SIGINT)
             try:
                 process.wait(timeout=5)
@@ -652,16 +783,35 @@ def main() -> None:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-        capture_thread.join(timeout=3)
-        if process.stdout is not None:
+
+        if capture_thread is not None:
+            capture_thread.join(timeout=3)
+        if process is not None and process.stdout is not None:
             process.stdout.close()
-        if active_event is not None:
-            print("[SHUTDOWN] Persisting the final partially observed event.", flush=True)
-            persist_event(conn, active_event)
+
+        if active_event is not None and database_writer_started:
+            print("[SHUTDOWN] Queueing the final partially observed event.", flush=True)
+            try:
+                database_writer.submit(active_event)
+            except Exception as exc:
+                shutdown_errors.append(str(exc))
+                print(f"[SHUTDOWN] Could not queue final event: {exc}", flush=True)
+
+        if database_writer_started:
+            try:
+                database_writer.stop()
+            except Exception as exc:
+                shutdown_errors.append(str(exc))
+                print(f"[SHUTDOWN] Database writer reported an error: {exc}", flush=True)
+
         ntp_monitor.stop()
-        conn.close()
-        if not interrupted and process.returncode not in (0, -signal.SIGINT, 130):
-            raise RuntimeError(f"rtl_sdr exited unexpectedly with code {process.returncode}.")
+
+    if capture_errors:
+        raise RuntimeError(capture_errors[0])
+    if shutdown_errors:
+        raise RuntimeError("; ".join(shutdown_errors))
+    if not interrupted and process is not None and process.returncode not in (0, -signal.SIGINT, 130):
+        raise RuntimeError(f"rtl_sdr exited unexpectedly with code {process.returncode}.")
 
 
 if __name__ == "__main__":
