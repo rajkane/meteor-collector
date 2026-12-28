@@ -35,17 +35,23 @@ name = "GRAVES"
 frequency_hz = 143050000
 
 [acquisition]
-center_frequency_hz = 143300000
-sample_rate_hz = 2400000
+# Keep GRAVES 10 kHz above DC to avoid placing the carrier in the FFT centre.
+center_frequency_hz = 143040000
+sample_rate_hz = 1000000
 rtl_block_bytes = 4096
-capture_queue_blocks = 512
-fft_size = 122880
-fft_hop_samples = 122880
+capture_queue_blocks = 256
+# 51.2 ms FFT window at 1 MS/s; frequency-bin spacing remains 19.53125 Hz.
+fft_size = 51200
+fft_hop_samples = 51200
 
 [detector]
 threshold_db = 12.0
-window_bandwidth_hz = 3000
-guard_bandwidth_hz = 5000
+continue_threshold_db = 9.0
+end_after_below_frames = 2
+# Total searched width is 5 kHz (+/- 2.5 kHz around the GRAVES carrier).
+window_bandwidth_hz = 5000
+# Noise reference extends to +/- 7 kHz around the GRAVES carrier.
+guard_bandwidth_hz = 7000
 minimum_duration_ms = 100
 maximum_duration_ms = 50000
 
