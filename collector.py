@@ -54,7 +54,10 @@ BIN_WIDTH_HZ = SAMPLE_RATE_HZ / FFT_SIZE
 WINDOW_BW_HZ = int(DETECTOR["window_bandwidth_hz"])
 GUARD_BAND_HZ = int(DETECTOR["guard_bandwidth_hz"])
 THRESHOLD_DB = float(DETECTOR["threshold_db"])
+CONTINUE_THRESHOLD_DB = float(DETECTOR["continue_threshold_db"])
+END_AFTER_BELOW_FRAMES = int(DETECTOR["end_after_below_frames"])
 MIN_DURATION_MS = int(DETECTOR["minimum_duration_ms"])
+MAX_DURATION_MS = int(DETECTOR["maximum_duration_ms"])
 NTP_MONITOR_INTERVAL_SECONDS = float(TIME_CONFIG["ntp_monitor_interval_seconds"])
 
 FRAME_DURATION_NS = round(FFT_SIZE / SAMPLE_RATE_HZ * 1_000_000_000)
@@ -306,6 +309,53 @@ class MeteorEvent:
         return int(round(duration_ns / 1_000_000))
 
 
+def update_event_state(
+    conn: sqlite3.Connection,
+    active_event: Optional[MeteorEvent],
+    below_continue_frames: int,
+    timestamp_ns: int,
+    scan_index: int,
+    metrics: dict,
+    time_sync_info: dict,
+) -> tuple[Optional[MeteorEvent], int]:
+    """Apply start/continue/end hysteresis and the configured maximum event duration.
+
+    An event starts at threshold_db. Once active, scans at or above
+    continue_threshold_db are retained. Lower scans are tolerated for the
+    configured number of consecutive frames and are not added to event_scans.
+    Long continuous echoes are split at the maximum duration; the current
+    qualifying scan starts the next segment so no continuation data is lost.
+    """
+    snr_db = float(metrics["snr_db"])
+
+    if active_event is None:
+        if snr_db >= THRESHOLD_DB:
+            return MeteorEvent(timestamp_ns, scan_index, metrics, time_sync_info), 0
+        return None, 0
+
+    if snr_db < CONTINUE_THRESHOLD_DB:
+        below_continue_frames += 1
+        if below_continue_frames >= END_AFTER_BELOW_FRAMES:
+            persist_event(conn, active_event)
+            return None, 0
+        return active_event, below_continue_frames
+
+    # A recovered scan continues the event and clears any pending weak-frame gap.
+    below_continue_frames = 0
+    projected_duration_ns = max(0, timestamp_ns - active_event.start_ns) + FRAME_DURATION_NS
+    projected_duration_ms = int(round(projected_duration_ns / 1_000_000))
+
+    if projected_duration_ms > MAX_DURATION_MS:
+        persist_event(conn, active_event)
+        # This is a continuation segment, so the lower continuation threshold
+        # is sufficient to begin it after a maximum-duration rollover.
+        active_event = MeteorEvent(timestamp_ns, scan_index, metrics, time_sync_info)
+    else:
+        active_event.add_scan(timestamp_ns, scan_index, metrics)
+
+    return active_event, 0
+
+
 def persist_event(conn: sqlite3.Connection, event: MeteorEvent) -> bool:
     """Persist one completed event and its per-scan measurements atomically."""
     if event.duration_ms < MIN_DURATION_MS:
@@ -503,6 +553,12 @@ def main() -> None:
     print(f" RTL block size   : {RTL_BLOCK_BYTES:,} bytes (~{(RTL_BLOCK_BYTES / 2 / SAMPLE_RATE_HZ) * 1000:.3f} ms each)", flush=True)
     print(f" Capture queue    : {CAPTURE_QUEUE_BLOCKS} blocks (~{CAPTURE_QUEUE_BLOCKS * RTL_BLOCK_BYTES / 2 / SAMPLE_RATE_HZ * 1000:.1f} ms)", flush=True)
     print(f" RTL block align  : {FFT_SIZE // (RTL_BLOCK_BYTES // 2)} synchronous blocks per FFT", flush=True)
+    print(
+        f" Event thresholds : start={THRESHOLD_DB:.1f} dB, "
+        f"continue={CONTINUE_THRESHOLD_DB:.1f} dB, "
+        f"end after {END_AFTER_BELOW_FRAMES} consecutive weak frames", flush=True,
+    )
+    print(f" Event duration   : {MIN_DURATION_MS}..{MAX_DURATION_MS} ms", flush=True)
     print(" Timestamps       : UTC mapped from I/Q block arrival using the disciplined system clock", flush=True)
     print(f" Time source      : {TIME_CONFIG['synchronization']} / NTP (UTC system clock)", flush=True)
     print(" Important        : absolute UTC accuracy depends on NTP quality and USB/host capture latency", flush=True)
@@ -529,6 +585,7 @@ def main() -> None:
     )
 
     active_event: Optional[MeteorEvent] = None
+    below_continue_frames = 0
     frame_index = 0
     pending_blocks = []
     interrupted = False
@@ -547,7 +604,7 @@ def main() -> None:
             if len(pending_blocks) < blocks_per_fft:
                 continue
 
-            # 60 x 4 KiB blocks form one complete 51.2 ms FFT window.
+            # An integer number of synchronous RTL blocks forms one FFT window.
             raw_iq = b"".join(record[0] for record in pending_blocks)
             last_block_mono_ns = pending_blocks[-1][1]
             last_block_utc_offset_ns = pending_blocks[-1][2]
@@ -556,14 +613,15 @@ def main() -> None:
             pending_blocks.clear()
 
             metrics = spectrum_from_iq(raw_iq, window, offsets_hz)
-            if metrics["snr_db"] >= THRESHOLD_DB:
-                if active_event is None:
-                    active_event = MeteorEvent(frame_utc_ns, frame_index, metrics, ntp_monitor.snapshot())
-                else:
-                    active_event.add_scan(frame_utc_ns, frame_index, metrics)
-            elif active_event is not None:
-                persist_event(conn, active_event)
-                active_event = None
+            active_event, below_continue_frames = update_event_state(
+                conn=conn,
+                active_event=active_event,
+                below_continue_frames=below_continue_frames,
+                timestamp_ns=frame_utc_ns,
+                scan_index=frame_index,
+                metrics=metrics,
+                time_sync_info=ntp_monitor.snapshot(),
+            )
 
             if frame_index % 20 == 0:
                 print(
