@@ -6,6 +6,10 @@ This project is a passive receiving system for detecting meteor echoes from the 
 
 The system is receive-only – **it does not transmit**. It is designed to run on a Raspberry Pi or another Linux computer with a compatible RTL-SDR receiver.
 
+Experimental operation
+
+Meteor Radar Hlohovec is currently in the testing and development phase. The system is continuously being refined, and its detection parameters have changed during testing. The database contains historical records collected under different receiver and detection algorithm configurations. The displayed statistics and detections are therefore preliminary and should not yet be considered validated scientific measurements of meteor activity.
+
 ## System overview
 
 The project consists of two main applications:
